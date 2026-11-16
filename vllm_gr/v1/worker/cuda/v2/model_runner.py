@@ -55,5 +55,7 @@ class CudaGRModelRunnerV2(GPUModelRunner):
     def sample_gr_stage(self, grammar_output=None):
         return self._gr_gpu_stage_runner.sample(grammar_output)
 
-    def capture_gr_startup(self, allow_eager_fallback):
-        return resources.capture_multibatch_forward(self, allow_eager_fallback=allow_eager_fallback)
+    def capture_gr_startup(self, allow_eager_fallback: bool, *, profile_only: bool = False) -> bool:
+        return resources.capture_multibatch_forward(
+            self, allow_eager_fallback=allow_eager_fallback, profile_only=profile_only
+        )

@@ -283,7 +283,7 @@ def make_patched_capture_model_v2(_orig_capture_model: Any) -> Any:
 
             capturing_enabled = monitor.cudagraph_capturing_enabled
             try:
-                self.capture_gr_startup(True)
+                self.capture_gr_startup(True, profile_only=profile_only)
             finally:
                 # Beam's local capture closes its window. Profiling runs
                 # inside native startup, which still needs to capture later.
