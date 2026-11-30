@@ -431,9 +431,11 @@ def _apply_v2_runner_patches() -> None:
 
 def install() -> None:
     """Install shared CUDA Worker utilities before patching the V2 runner."""
+    from vllm_gr.v1.scoring.gdn_cache_layout import install_gdn_cache_worker_layout
     from vllm_gr.v1.worker.cuda.runner_installer import install_worker_hooks
 
     install_worker_hooks()
+    install_gdn_cache_worker_layout()
     _apply_v2_runner_patches()
 
 

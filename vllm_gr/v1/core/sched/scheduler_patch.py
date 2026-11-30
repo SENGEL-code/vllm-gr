@@ -126,9 +126,13 @@ def apply_scheduler_patch():
         install_gr_scheduler_methods,
     )
     from vllm_gr.v1.scoring.cache_policy import install_scoring_cache_policy
+    from vllm_gr.v1.scoring.gdn_cache_layout import install_gdn_cache_planner
+    from vllm_gr.v1.scoring.gdn_slots import install_gdn_slot_pool
     from vllm_gr.v1.scoring.scheduler import schedule_scoring
 
+    install_gdn_cache_planner()
     install_scoring_cache_policy(Scheduler)
+    install_gdn_slot_pool(Scheduler)
     install_gr_scheduler_methods(Scheduler)
 
     if not getattr(Scheduler.has_requests, "_gr_retirement_work", False):
@@ -592,11 +596,12 @@ def validate_scheduler_patch() -> str | None:
     from vllm.v1.core.sched.scheduler import Scheduler
 
     from vllm_gr.v1.scoring.cache_policy import scoring_cache_policy_installed
+    from vllm_gr.v1.scoring.gdn_slots import gdn_slot_pool_installed
 
     if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False) and getattr(
         Scheduler.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False
     ):
-        if scoring_cache_policy_installed(Scheduler):
+        if scoring_cache_policy_installed(Scheduler) and gdn_slot_pool_installed(Scheduler):
             return None
         return "Native scoring cache hook is missing"
     return "Scheduler Beam dispatch or completion hook is missing"

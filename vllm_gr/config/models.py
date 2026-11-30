@@ -59,6 +59,7 @@ class DeploymentOptions:
     prefill_token_buckets: tuple[int, ...] | None = DEFAULT_PREFILL_TOKEN_BUCKETS
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
     prefill_kv_bound: int | None = None
+    scoring_gdn_slots: int | None = None
     npu_bsnd_capture_specs: str = ""
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
@@ -100,18 +101,20 @@ class DeploymentOptions:
                 or any(type(v) is not int or v < 1 for v in value)
             ):
                 raise ValueError(f"gr.{key} requires a nonempty list of positive integers")
-            if key in ("prefill_token_buckets", "beam_batch_sizes") and list(value) != sorted(
-                set(value)
-            ):
+            if key in (
+                "prefill_token_buckets",
+                "beam_batch_sizes",
+            ) and list(value) != sorted(set(value)):
                 raise ValueError(f"gr.{key} must be strictly increasing")
             object.__setattr__(self, key, tuple(value))
         for key in (
             "result_width",
             "prefill_kv_bound",
+            "scoring_gdn_slots",
             "topk_keep",
         ):
             value = getattr(self, key)
-            if value is None and key in ("result_width", "prefill_kv_bound"):
+            if value is None and key != "topk_keep":
                 continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"gr.{key} requires a positive integer")
@@ -121,7 +124,11 @@ class DeploymentOptions:
             raise ValueError(
                 "gr.topk_keep must be in 1..256 and topk_select must be i32, i64 or flash"
             )
-        for key in ("prefill_graph_enabled", "npu_stage_lm_head", "prefix_calibration"):
+        for key in (
+            "prefill_graph_enabled",
+            "npu_stage_lm_head",
+            "prefix_calibration",
+        ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError(f"gr.{key} requires a boolean")
         if self.head_slice != "auto" and (type(self.head_slice) is not int or self.head_slice < 0):

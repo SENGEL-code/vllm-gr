@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Literal
 
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
@@ -81,6 +82,12 @@ def _make_wave(scheduler: "Scheduler", rows: list[_Row]):
     suffix_tokens = 0
     cap = scheduler.max_num_scheduled_tokens
     cache = scheduler.kv_cache_manager
+    coordinator = cache.coordinator
+    gdn_pool = getattr(coordinator, "scoring_gdn_pool", None)
+    check_capacity = gdn_pool is not None and not scheduler.running
+    if check_capacity:
+        pages_left = cache.block_pool.get_num_free_blocks()
+        slots_left = gdn_pool.get_num_free_blocks()
 
     for index, row in enumerate(rows):
         prefix = max(0, row.boundary - row.computed)
@@ -92,6 +99,22 @@ def _make_wave(scheduler: "Scheduler", rows: list[_Row]):
             index > 0 and (prefix_tokens + additional_prefix > cap or suffix_tokens + suffix > cap)
         ):
             break
+
+        if check_capacity:
+            # Reserve for both passes before mutating native allocation state.
+            # Charge whole attention pages. Align-mode GDN can keep a source,
+            # a checkpoint and a private destination live simultaneously.
+            pages = slots = 0
+            for manager in coordinator.single_type_managers:
+                blocks = cdiv(row.request.num_prompt_tokens, manager.block_size)
+                if manager.block_pool is gdn_pool:
+                    slots += min(blocks, 3)
+                else:
+                    pages += blocks
+            if index > 0 and (pages > pages_left or slots > slots_left):
+                break
+            pages_left -= pages
+            slots_left -= slots
 
         if follows:
             followers.append(row)

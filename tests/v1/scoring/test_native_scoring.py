@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 
 from vllm_gr.v1.scoring.cache_policy import (
     _cap_lookup,
@@ -16,7 +18,8 @@ from vllm_gr.v1.scoring.cache_policy import (
     _split_at_boundary,
 )
 from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
-from vllm_gr.v1.scoring.scheduler import select_lane
+from vllm_gr.v1.scoring.gdn_slots import partition_gdn_slots
+from vllm_gr.v1.scoring.scheduler import _make_wave, _Row, select_lane
 from vllm_gr.v1.worker import scoring_v2
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -186,3 +189,53 @@ def test_scoring_dispatch_ratio_is_work_conserving():
     ]
     assert select_lane(True, False, 3) == "hit"
     assert select_lane(False, True, 0) == "miss"
+
+
+def test_gdn_slot_capacity_and_reclamation_are_independent():
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    recurrent = MambaSpec(
+        block_size=16,
+        shapes=((4, 8), (1, 8, 8)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        num_blocks=24,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attention"], attention),
+            KVCacheGroupSpec(["gdn"], recurrent),
+        ],
+    )
+    manager = KVCacheManager(config, max_model_len=64, scheduler_block_size=16, hash_block_size=16)
+    state = partition_gdn_slots(manager, 8)
+    pages = manager.block_pool
+    held_state = state.get_new_blocks(8)
+    assert state.get_num_free_blocks() == 0
+    assert pages.get_num_free_blocks() == 23
+    assert {block.block_id for block in held_state} == set(range(1, 9))
+
+    # Capacity failure is detected before either manager consumes a page.
+    request = SimpleNamespace(request_id="blocked")
+    required = manager.coordinator.get_num_blocks_to_allocate(
+        request.request_id, 16, ((), ()), 0, 0, 0, 16
+    )
+    assert required > pages.get_num_free_blocks()
+    assert pages.get_num_free_blocks() == 23
+
+    held_page = pages.get_new_blocks(1)
+    assert held_page[0].block_id == 1
+    pages.free_blocks(held_page + held_state)
+    assert pages.get_num_free_blocks() == 23
+    assert state.get_num_free_blocks() == 8
+    assert manager.reset_prefix_cache()
+
+    scheduler = SimpleNamespace(
+        kv_cache_manager=manager, max_num_scheduled_tokens=512, max_num_running_reqs=4, running=[]
+    )
+    requests = [
+        SimpleNamespace(num_prompt_tokens=64, block_hashes=[bytes([index])]) for index in range(3)
+    ]
+    leaders, followers, suffixes = _make_wave(scheduler, [_Row(item, 16, 0) for item in requests])
+    assert [row.request for row in leaders] == requests[:2]
+    assert not followers and not suffixes

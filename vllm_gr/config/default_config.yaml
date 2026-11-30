@@ -70,6 +70,7 @@ gr:
   ]                                        # Replace the whole list. null: native V2 buckets or the V1 default range.
   prefill_kv_bound: null                   # Positive lower bound for captured Attention KV length; null: infer from buckets.
                                            # An explicit bound also adds short buckets 1 and 16, up to the largest bucket.
+  scoring_gdn_slots: null                  # Reserve independent GDN state slots on CUDA V2 Hybrid models.
   enable_short_suffix_attention: true      # Allow short-suffix Attention optimization for Beam.
   trie_retention_seconds: 60               # Retain old tries for this many seconds after hot update; nonnegative.
   admin_host: 127.0.0.1                    # Bind address for the gRPC management service.
