@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Configure the packed token bucket plan for Native Scoring."""
+
+from copy import deepcopy
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm.engine.arg_utils import EngineArgs
+
+    from vllm_gr.config import GRConfig
+
+
+def configure_scoring_graphs(native_args: "EngineArgs", gr: "GRConfig") -> None:
+    buckets = gr.deployment.scoring_token_buckets
+    if buckets is None:
+        return
+    if gr.beam_max_width is not None:
+        raise ValueError("gr.scoring_token_buckets requires Beam disabled")
+    if native_args.enforce_eager:
+        if gr.deployment.scoring_graph_warmup_shapes is not None:
+            raise ValueError("Scoring graph warmup requires enforce_eager=False")
+        return
+
+    from vllm.config import CompilationConfig
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    compilation = deepcopy(native_args.compilation_config) or CompilationConfig()
+    if (
+        compilation.cudagraph_capture_sizes is not None
+        or compilation.max_cudagraph_capture_size is not None
+    ):
+        raise ValueError("Set CUDA graph sizes with gr.scoring_token_buckets for Native Scoring")
+
+    if gr.deployment.scoring_graph_mode == "full":
+        if compilation.cudagraph_mode not in (None, CUDAGraphMode.NONE):
+            raise ValueError("Full Scoring graphs manage capture independently of native graphs")
+        # V2 still prepares the real prefill metadata. GR owns capture and replay
+        # because the native full graph manager only captures GDN decode shapes.
+        compilation.mode = CompilationMode.NONE
+        compilation.cudagraph_mode = CUDAGraphMode.NONE
+        native_args.compilation_config = compilation
+        return
+
+    if compilation.cudagraph_mode not in (None, CUDAGraphMode.PIECEWISE):
+        raise ValueError("gr.scoring_graph_mode=piecewise requires PIECEWISE native graphs")
+
+    # Native setup filters the sizes against the worker capacity and warms
+    # the graph cache before accepting requests.
+    compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    compilation.cudagraph_capture_sizes = list(buckets)
+    native_args.compilation_config = compilation
+
+
+def scoring_graph_token_cap(config) -> int | None:
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_gr.config import GRConfig
+
+    settings = GRConfig.from_vllm_config(config).deployment
+    # A bucket boundary only limits batching when it guarantees replay.
+    if settings.scoring_token_buckets is None or settings.scoring_graph_exact_tokens:
+        return None
+    if settings.scoring_graph_mode == "full":
+        if config.model_config.enforce_eager:
+            return None
+        return settings.scoring_token_buckets[-1]
+    compilation = config.compilation_config
+    if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE:
+        return None
+    return max(compilation.cudagraph_capture_sizes or (), default=None)

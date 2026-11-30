@@ -5,19 +5,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from vllm_gr.config import GRConfig
 from vllm_gr.v1.scoring.protocol import ScoringOutputType, parse_scoring_args
 from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
+from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs, can_capture_scoring_backbone
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -33,11 +38,66 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
 
     execute = partial(forward, runner)
 
-    if dispatch.prefix is not None:
-        execute(dispatch.prefix, *args, **kwargs)
-        advance_scoring_prefix(runner)
+    with scoring_graph_dispatch(runner):
+        if dispatch.prefix is not None:
+            execute(dispatch.prefix, *args, **kwargs)
+            advance_scoring_prefix(runner)
 
-    return execute(output, *args, **kwargs)
+        return execute(output, *args, **kwargs)
+
+
+@contextmanager
+def scoring_graph_dispatch(runner: Any) -> Iterator[None]:
+    settings = GRConfig.from_vllm_config(runner.vllm_config).deployment
+    manager = runner.cudagraph_manager
+    if (
+        settings.scoring_token_buckets is not None
+        and settings.scoring_graph_mode == "full"
+        and manager is not None
+        and can_capture_scoring_backbone(runner)
+    ):
+        entry = getattr(runner, "_gr_scoring_backbone", None)
+        if entry is None or entry[0] is not manager:
+            graphs = ScoringBackboneGraphs(
+                runner, settings.scoring_token_buckets, settings.scoring_graph_exact_tokens
+            )
+            runner._gr_scoring_backbone = (manager, graphs)
+        else:
+            graphs = entry[1]
+        with graphs.dispatch(runner):
+            yield
+        return
+
+    if manager is None or not settings.scoring_graph_exact_tokens:
+        yield
+        return
+
+    native_dispatch = manager.dispatch
+    prior_override = vars(manager).get("dispatch")
+
+    def exact_dispatch(num_reqs, num_tokens, *args, **kwargs):
+        descriptor = native_dispatch(num_reqs, num_tokens, *args, **kwargs)
+        if descriptor.num_tokens == num_tokens and descriptor.num_reqs in (None, num_reqs):
+            return descriptor
+
+        # Select the real shape before V2 prepares inputs. Trimming outputs
+        # after a padded graph replay would still execute its fixed-size GEMMs.
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=descriptor.num_active_loras,
+            num_ubatches=descriptor.num_ubatches,
+        )
+
+    manager.dispatch = exact_dispatch
+    try:
+        yield
+    finally:
+        if prior_override is None:
+            del manager.dispatch
+        else:
+            manager.dispatch = prior_override
 
 
 @torch.inference_mode()

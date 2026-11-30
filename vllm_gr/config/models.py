@@ -60,6 +60,10 @@ class DeploymentOptions:
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
     prefill_kv_bound: int | None = None
     scoring_gdn_slots: int | None = None
+    scoring_token_buckets: tuple[int, ...] | None = None
+    scoring_graph_mode: str = "full"
+    scoring_graph_exact_tokens: bool = False
+    scoring_graph_warmup_shapes: tuple[tuple[int, ...], ...] | None = None
     npu_bsnd_capture_specs: str = ""
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
@@ -84,6 +88,8 @@ class DeploymentOptions:
         return cls(**data)
 
     def __post_init__(self) -> None:
+        if self.scoring_graph_mode not in ("full", "piecewise"):
+            raise ValueError("gr.scoring_graph_mode must be 'full' or 'piecewise'")
         if self.beam_batch_sizes is None:
             object.__setattr__(self, "beam_batch_sizes", DEFAULT_BEAM_BATCH_SIZES)
         for key in (
@@ -91,6 +97,7 @@ class DeploymentOptions:
             "candidate_width",
             "prefill_token_buckets",
             "beam_batch_sizes",
+            "scoring_token_buckets",
         ):
             value = getattr(self, key)
             if value is None:
@@ -104,9 +111,35 @@ class DeploymentOptions:
             if key in (
                 "prefill_token_buckets",
                 "beam_batch_sizes",
+                "scoring_token_buckets",
             ) and list(value) != sorted(set(value)):
                 raise ValueError(f"gr.{key} must be strictly increasing")
             object.__setattr__(self, key, tuple(value))
+        shapes = self.scoring_graph_warmup_shapes
+        if shapes is not None:
+            if self.scoring_graph_mode != "full" or self.scoring_token_buckets is None:
+                raise ValueError("gr.scoring_graph_warmup_shapes requires full Scoring buckets")
+            if (
+                not isinstance(shapes, (list, tuple))
+                or not shapes
+                or any(
+                    not isinstance(shape, (list, tuple))
+                    or not shape
+                    or any(type(tokens) is not int or tokens < 2 for tokens in shape)
+                    or sum(shape) > self.scoring_token_buckets[-1]
+                    or (
+                        self.scoring_graph_exact_tokens
+                        and sum(shape) not in self.scoring_token_buckets
+                    )
+                    for shape in shapes
+                )
+            ):
+                raise ValueError(
+                    "gr.scoring_graph_warmup_shapes requires prefill lengths inside the token buckets"
+                )
+            object.__setattr__(
+                self, "scoring_graph_warmup_shapes", tuple(tuple(shape) for shape in shapes)
+            )
         for key in (
             "result_width",
             "prefill_kv_bound",
@@ -126,6 +159,7 @@ class DeploymentOptions:
             )
         for key in (
             "prefill_graph_enabled",
+            "scoring_graph_exact_tokens",
             "npu_stage_lm_head",
             "prefix_calibration",
         ):

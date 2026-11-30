@@ -14,6 +14,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from .cache_policy import aligned_scoring_boundary, scoring_boundary
+from .graph_policy import scoring_graph_token_cap
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -73,7 +74,7 @@ def _prefix_key(scheduler: "Scheduler", row: _Row):
     return hashes[index]
 
 
-def _make_wave(scheduler: "Scheduler", rows: list[_Row]):
+def _make_wave(scheduler: "Scheduler", rows: list[_Row], *, graph_cap: int | None = None):
     leaders = []
     followers = []
     suffixes = []
@@ -81,6 +82,8 @@ def _make_wave(scheduler: "Scheduler", rows: list[_Row]):
     prefix_tokens = 0
     suffix_tokens = 0
     cap = scheduler.max_num_scheduled_tokens
+    graph_cap = min(graph_cap, cap) if graph_cap is not None else cap
+    prefix_cap = suffix_cap = graph_cap
     cache = scheduler.kv_cache_manager
     coordinator = cache.coordinator
     gdn_pool = getattr(coordinator, "scoring_gdn_pool", None)
@@ -95,8 +98,19 @@ def _make_wave(scheduler: "Scheduler", rows: list[_Row]):
         key = _prefix_key(scheduler, row) if prefix and cache.enable_caching else None
         follows = key is not None and key in seen
         additional_prefix = 0 if follows else prefix
+        if index == 0:
+            # Prefer graph-sized batches for each pass. An oversized row
+            # still gets the native token budget for eager or chunked prefill.
+            if additional_prefix > graph_cap:
+                prefix_cap = cap
+            if suffix > graph_cap:
+                suffix_cap = cap
         if index >= scheduler.max_num_running_reqs or (
-            index > 0 and (prefix_tokens + additional_prefix > cap or suffix_tokens + suffix > cap)
+            index > 0
+            and (
+                prefix_tokens + additional_prefix > prefix_cap
+                or suffix_tokens + suffix > suffix_cap
+            )
         ):
             break
 
@@ -223,7 +237,8 @@ def schedule_scoring(
         streak = getattr(scheduler, "_scoring_hit_streak", 0)
         lane = select_lane(bool(groups["hit"]), bool(groups["miss"]), streak)
 
-    leaders, followers, suffixes = _make_wave(scheduler, groups[lane])
+    graph_cap = scoring_graph_token_cap(scheduler.vllm_config)
+    leaders, followers, suffixes = _make_wave(scheduler, groups[lane], graph_cap=graph_cap)
     prefix = None
     with ExitStack() as pins:
         # Earlier admissions in the same batch may otherwise evict a later

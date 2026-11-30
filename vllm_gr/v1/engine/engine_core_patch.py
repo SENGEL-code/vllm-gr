@@ -8,8 +8,7 @@ from __future__ import annotations
 import time
 from functools import wraps
 
-from vllm.logger import init_logger
-
+from vllm_gr.logger import init_logger
 from vllm_gr.v1.core.kv_cache_utils import apply_kv_hash_memo_patch
 from vllm_gr.v1.core.sched.scheduler_patch import apply_scheduler_patch
 from vllm_gr.v1.engine.wire import register_engine_core_request_types
@@ -41,6 +40,11 @@ def make_patched_engine_init(original):
 
         config = GRConfig.from_vllm_config(self.vllm_config)
         if config.beam_max_width is None:
+            if shapes := config.deployment.scoring_graph_warmup_shapes:
+                from vllm_gr.v1.scoring.warmup import prewarm_scoring_shapes
+
+                prewarm_scoring_shapes(self, shapes)
+                logger.info("Finished scoring graph startup warmup for %d batches", len(shapes))
             return
         counts = self.model_executor.collective_rpc(loaded_constraint_trie_count)
         if not counts or any(type(n) is not int or n < 1 or n != counts[0] for n in counts):

@@ -3,11 +3,13 @@
 
 """Qwen3.5 Native Scoring through the CUDA worker and Hybrid KV manager."""
 
+import multiprocessing
 import os
 import random
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import SamplingParams
 
@@ -205,6 +207,147 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_s
         torch.testing.assert_close(
             torch.tensor(normalized.values),
             torch.tensor([reference[0][token].logprob for token in labels]),
+            atol=0.18,
+            rtol=0,
+        )
+
+
+@pytest.mark.l3
+@pytest.mark.gpu_test
+@pytest.mark.model_test
+@pytest.mark.parametrize("exact_tokens", [False, True], ids=["padded", "exact"])
+def test_scoring_replays_packed_token_buckets_with_variable_rows(monkeypatch, exact_tokens):
+    model = os.environ.get("VLLM_GR_SCORING_TEST_MODEL")
+    if not model or not torch.cuda.is_available():
+        pytest.skip("Set VLLM_GR_SCORING_TEST_MODEL to a local Qwen3.5-2B checkpoint on CUDA")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    # Exercise capture and replay in a fresh CUDA worker process, matching
+    # service startup and isolating process-wide native graph state.
+    process = multiprocessing.get_context("spawn").Process(
+        target=_run_packed_scoring_gpu, args=(model, exact_tokens)
+    )
+    process.start()
+    try:
+        process.join(timeout=200)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
+def _run_packed_scoring_gpu(model, exact_tokens):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    buckets = [64, 128, 256, 384, 640, 896, 1024]
+    if exact_tokens:
+        buckets = sorted([*buckets, 16, 220])
+    labels = [451, 71, 32, 200]
+
+    with (
+        GRLLM(
+            model=model,
+            gr={
+                "beam_width": None,
+                "candidate_width": None,
+                "scoring_gdn_slots": 64,
+                "scoring_token_buckets": buckets,
+                "scoring_graph_mode": "piecewise",
+                "scoring_graph_exact_tokens": exact_tokens,
+            },
+            max_model_len=2048,
+            block_size=16,
+            max_num_batched_tokens=2048,
+            max_num_seqs=4,
+            enable_prefix_caching=True,
+            enable_chunked_prefill=True,
+            mamba_cache_mode="align",
+            gpu_memory_utilization=0.35,
+            skip_tokenizer_init=True,
+            language_model_only=True,
+            async_scheduling=False,
+            logprobs_mode="raw_logprobs",
+        ) as llm,
+        pytest.MonkeyPatch.context() as monkeypatch,
+    ):
+        core = llm.llm_engine.engine_core.engine_core
+        runner = core.model_executor.driver_worker.worker.model_runner
+        graphs = runner.cudagraph_manager
+        compilation = runner.vllm_config.compilation_config
+        assert compilation.cudagraph_capture_sizes == buckets
+        assert compilation.cudagraph_mode == CUDAGraphMode.PIECEWISE
+
+        rng = random.Random(219)
+        boundary = core.scheduler.block_size
+        assert boundary == 16
+        prefix = [rng.randrange(100, 10_000) for _ in range(boundary)]
+        suffix = [rng.randrange(100, 10_000) for _ in range(1200)]
+        prompts = [
+            prefix + suffix[:77],
+            prefix + suffix[700:843],
+            prefix + suffix[:220],
+            prefix + suffix[:219],
+            prefix + suffix,
+        ]
+
+        # Evaluate the same prompts eagerly through the same initialized
+        # worker, with an empty cacheable prefix.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(graphs, "_graphs_captured", False)
+            reference = llm.score_batch(
+                [ScoringRequest(prompt) for prompt in prompts], labels, output_type="logprobs"
+            )
+
+        steps = []
+        prepare_inputs = runner.prepare_inputs
+        replay = BreakableCUDAGraphCapture.replay
+        replays = []
+
+        def record_inputs(output, req_state, descriptor):
+            batch = prepare_inputs(output, req_state, descriptor)
+            if exact_tokens:
+                assert batch.input_ids.shape[0] == batch.num_tokens
+            steps.append(
+                (descriptor.cg_mode, descriptor.num_tokens, batch.query_start_loc_np.tolist())
+            )
+            return batch
+
+        def record_graph(graph):
+            replays.append(id(graph))
+            return replay(graph)
+
+        monkeypatch.setattr(runner, "prepare_inputs", record_inputs)
+        monkeypatch.setattr(BreakableCUDAGraphCapture, "replay", record_graph)
+        cold = llm.score_batch(
+            [ScoringRequest(prompt, boundary) for prompt in prompts[:2]],
+            labels,
+            output_type="logprobs",
+        )
+        warm = [
+            llm.score_batch([ScoringRequest(prompt, boundary)], labels, output_type="logprobs")[0]
+            for prompt in prompts[2:]
+        ]
+        assert [row.cached_prefix_len for row in cold + warm] == [0] + [boundary] * 4
+        replay_count = 3 if exact_tokens else 4
+        assert [mode for mode, _, _ in steps] == (
+            [CUDAGraphMode.PIECEWISE] * replay_count + [CUDAGraphMode.NONE] * (5 - replay_count)
+        )
+        expected_sizes = [16, 220, 220, 219, 1200] if exact_tokens else [64, 256, 256, 256, 1200]
+        assert [bucket for _, bucket, _ in steps] == expected_sizes
+        assert [offsets for _, _, offsets in steps] == [
+            [0, boundary],
+            [0, 77, 220],
+            [0, 220],
+            [0, 219],
+            [0, 1200],
+        ]
+        assert len(replays) == replay_count
+        assert replays[1] == replays[2]
+        torch.testing.assert_close(
+            torch.tensor([row.values for row in cold + warm]),
+            torch.tensor([row.values for row in reference]),
             atol=0.18,
             rtol=0,
         )

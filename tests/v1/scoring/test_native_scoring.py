@@ -8,9 +8,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from vllm.config import CompilationConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 
+from vllm_gr.config import GRConfig
+from vllm_gr.config.models import DeploymentOptions
 from vllm_gr.v1.scoring.cache_policy import (
     _cap_lookup,
     _cap_write,
@@ -19,6 +23,7 @@ from vllm_gr.v1.scoring.cache_policy import (
 )
 from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
 from vllm_gr.v1.scoring.gdn_slots import partition_gdn_slots
+from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
 from vllm_gr.v1.scoring.scheduler import _make_wave, _Row, select_lane
 from vllm_gr.v1.worker import scoring_v2
 
@@ -189,6 +194,51 @@ def test_scoring_dispatch_ratio_is_work_conserving():
     ]
     assert select_lane(True, False, 3) == "hit"
     assert select_lane(False, True, 0) == "miss"
+
+
+def test_scoring_graph_buckets_configure_native_piecewise_capture():
+    compilation = CompilationConfig()
+    native_args = SimpleNamespace(compilation_config=compilation, enforce_eager=False)
+    gr = GRConfig(
+        deployment=DeploymentOptions(
+            scoring_token_buckets=(64, 256, 1024), scoring_graph_mode="piecewise"
+        )
+    )
+    configure_scoring_graphs(native_args, gr)
+    assert native_args.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    assert native_args.compilation_config.cudagraph_capture_sizes == [64, 256, 1024]
+    assert compilation.cudagraph_capture_sizes is None
+
+    native_args.enforce_eager = True
+    native_args.compilation_config = compilation
+    configure_scoring_graphs(native_args, gr)
+    assert native_args.compilation_config is compilation
+
+
+def test_scoring_graph_buckets_disable_native_capture_for_full_backbone():
+    native_args = SimpleNamespace(compilation_config=CompilationConfig(), enforce_eager=False)
+    gr = GRConfig(deployment=DeploymentOptions(scoring_token_buckets=(64, 256, 1024)))
+    configure_scoring_graphs(native_args, gr)
+    assert native_args.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert native_args.compilation_config.cudagraph_capture_sizes is None
+
+
+def test_scoring_wave_keeps_each_pass_within_graph_budget_when_possible():
+    cache = SimpleNamespace(coordinator=SimpleNamespace(), enable_caching=False)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=cache, max_num_scheduled_tokens=2048, max_num_running_reqs=8
+    )
+    rows = [_Row(SimpleNamespace(num_prompt_tokens=600), 0, 0) for _ in range(3)]
+    _, _, suffixes = _make_wave(scheduler, rows, graph_cap=1024)
+    assert suffixes == rows[:1]
+
+    oversized = _Row(SimpleNamespace(num_prompt_tokens=1200), 0, 0)
+    _, _, suffixes = _make_wave(scheduler, [oversized, *rows], graph_cap=1024)
+    assert suffixes == [oversized, rows[0]]
+
+    miss = [_Row(SimpleNamespace(num_prompt_tokens=760), 600, 0) for _ in range(3)]
+    leaders, _, _ = _make_wave(scheduler, miss, graph_cap=1024)
+    assert leaders == miss[:1]
 
 
 def test_gdn_slot_capacity_and_reclamation_are_independent():

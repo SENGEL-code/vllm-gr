@@ -90,7 +90,14 @@ def create_engine_config(self, usage_context=None, headless=False):
                 "the effective candidate width. Alternatively, use GRLLM or vllm serve --gr."
             )
         effective_gr_config = load_gr_config()
+    from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
+
+    configure_scoring_graphs(native_args, effective_gr_config)
     config = origin_create_engine_config(native_args, usage_context, headless)
+    if effective_gr_config.deployment.scoring_token_buckets is not None and (
+        config.device_config.device_type != "cuda" or not config.use_v2_model_runner
+    ):
+        raise ValueError("gr.scoring_token_buckets requires CUDA ModelRunner V2")
     service = engine_config_service()
     service.apply_native_defaults(config)
     attention = getattr(config, "attention_config", None)
