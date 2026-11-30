@@ -21,9 +21,8 @@ def configure_model_runner_default() -> None:
     vLLM constructs its configuration.
 
     An explicit ``VLLM_USE_V2_MODEL_RUNNER=1`` (or any truthy spelling) is
-    preserved as an opt-in experimental path: the V2 runner is
-    beam_search-only (``execution_mode=v1`` persistent GR stage path).  The
-    LEGACY ``beam_data`` frame stack is not supported under V2 and fails fast.
+    preserved as an opt-in experimental path for Native Scoring and
+    persistent GR Beam stages. Legacy ``beam_data`` frames fail fast in V2.
     """
     value = os.environ.get("VLLM_USE_V2_MODEL_RUNNER")
     if value is None:
@@ -41,8 +40,8 @@ def configure_model_runner_default() -> None:
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
         logger.warning(
             "VLLM_USE_V2_MODEL_RUNNER=%s is an experimental vllm-gr path; "
-            "the V2 runner is beam_search-only (legacy beam_data frames "
-            "fail fast).",
+            "V2 supports Native Scoring and persistent GR Beam stages "
+            "(legacy beam_data frames fail fast).",
             value,
         )
     elif normalized in ("0", "false", "no", "off", ""):

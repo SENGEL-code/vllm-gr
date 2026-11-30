@@ -105,6 +105,7 @@ def test_scheduler_patch_processes_subclass_super_chain_once(
 
     class BaseScheduler:
         def __init__(self) -> None:
+            self.vllm_config = None
             coordinator = SimpleNamespace(cache_blocks=lambda *_args, **_kwargs: None)
             self.kv_cache_manager = SimpleNamespace(
                 coordinator=coordinator,
@@ -128,6 +129,9 @@ def test_scheduler_patch_processes_subclass_super_chain_once(
 
         def update_from_output(self, *args, **kwargs):
             return {}
+
+        def _mamba_block_aligned_split(self, _request, count, *_args):
+            return count
 
         def schedule(self, throttle_prefills=False):
             native_calls.append(("base", throttle_prefills))

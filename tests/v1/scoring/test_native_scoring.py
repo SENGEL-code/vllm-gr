@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+"""Native Scoring prefix-cap and selected-token result contracts."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from vllm_gr.v1.scoring.cache_policy import (
+    _cap_lookup,
+    _cap_write,
+    _keep_scoring_checkpoint,
+    _split_at_boundary,
+)
+from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
+from vllm_gr.v1.scoring.scheduler import select_lane
+from vllm_gr.v1.worker import scoring_v2
+
+pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
+
+def request(boundary, output_type="raw_logits"):
+    return SimpleNamespace(
+        num_prompt_tokens=112,
+        sampling_params=SimpleNamespace(
+            extra_args={
+                SCORING_ARGS_KEY: {
+                    "cacheable_prefix_len": boundary,
+                    "output_type": output_type,
+                }
+            }
+        ),
+        block_hashes=[],
+    )
+
+
+@pytest.mark.parametrize("boundary", [-1, 113, True, 1.5])
+def test_invalid_boundary(boundary):
+    with pytest.raises(ValueError, match="cacheable_prefix_len"):
+        parse_scoring_args(request(boundary).sampling_params.extra_args, 112)
+
+
+def test_prefix_read_and_publish_use_native_boundaries():
+    lookup_limits = []
+    writes = []
+
+    def find_hit(_hashes, limit):
+        lookup_limits.append(limit)
+        return ["blocks"], limit, 0
+
+    coordinator = SimpleNamespace(scheduler_block_size=16, find_longest_cache_hit=find_hit)
+    manager = SimpleNamespace(
+        coordinator=coordinator,
+        empty_kv_cache_blocks=(),
+        enable_kv_cache_events=False,
+        prefix_cache_lookup_enabled=lambda _request: True,
+        create_kv_cache_blocks=lambda blocks: blocks,
+    )
+    lookup = _cap_lookup(lambda _manager, _request: ("native", 112, 0))
+    publish = _cap_write(lambda _coordinator, _request, count: writes.append(count))
+    assert lookup(manager, request(0)) == ((), 0, 0)
+    assert lookup(manager, request(103)) == (["blocks"], 96, 0)
+    assert lookup(manager, request(112)) == (["blocks"], 96, 0)
+    assert lookup(manager, SimpleNamespace(sampling_params=None, num_prompt_tokens=112)) == (
+        "native",
+        112,
+        0,
+    )
+    publish(coordinator, request(103), 111)
+    publish(coordinator, request(103), 64)
+    publish(coordinator, request(0), 112)
+    assert lookup_limits == [96, 96]
+    assert writes == [96, 64, 0]
+
+
+def test_label_row_reuse_keeps_token_order_across_batches():
+    runner = SimpleNamespace()
+    device = torch.device("cpu")
+    first = scoring_v2._Readout([3, 0], "raw_logits")
+    second = scoring_v2._Readout([2, 1, 4], "logprobs")
+
+    batch = scoring_v2._transport_token_ids(runner, [first, first], device)
+    single = scoring_v2._transport_token_ids(runner, [first], device)
+    assert single.data_ptr() == batch.data_ptr()
+    assert batch.tolist() == [[3, 3, 0], [3, 3, 0]]
+
+    mixed = scoring_v2._transport_token_ids(runner, [first, second], device)
+    updated = scoring_v2._transport_token_ids(runner, [second], device)
+    assert mixed.tolist() == [[3, 3, 0, 3], [2, 2, 1, 4]]
+    assert updated.tolist() == [[2, 2, 1, 4]]
+
+
+def test_score_readout_preserves_token_order_and_full_vocab_normalization(monkeypatch):
+    hidden_states = torch.tensor(
+        [[1.0, 2.0, 5.0, 4.0], [0.0, 0.0, 0.0, 0.0], [-1.0, 2.0, 1.0, 3.0]]
+    )
+    projected = []
+
+    def compute_logits(rows):
+        projected.append(rows)
+        return rows
+
+    def output_counts(counts, seq_lens, _offsets, _mapping, prefill_lens):
+        return counts.masked_fill(seq_lens < prefill_lens, 0), torch.zeros_like(counts)
+
+    monkeypatch.setattr(scoring_v2, "get_num_sampled_and_rejected", output_counts)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(compute_logits=compute_logits),
+        req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([2, 2, 2]))),
+    )
+    new_requests = []
+    for request_id, token_ids, mode in (
+        ("a", [3, 0], "raw_logits"),
+        ("b", [2, 1], "logprobs"),
+        ("c", [0, 2], "logprobs"),
+    ):
+        params = request(0, mode).sampling_params
+        params.logprob_token_ids = token_ids
+        new_requests.append(
+            SimpleNamespace(req_id=request_id, prompt_len=2, sampling_params=params)
+        )
+    scoring_v2.update_scoring_requests(
+        runner,
+        SimpleNamespace(
+            finished_req_ids=set(), preempted_req_ids=None, scheduled_new_reqs=new_requests
+        ),
+    )
+
+    batch = SimpleNamespace(
+        req_ids=["a", "b", "c"],
+        num_reqs=3,
+        num_draft_tokens=0,
+        seq_lens=torch.tensor([2, 1, 2]),
+        cu_num_logits=torch.arange(4),
+        idx_mapping=torch.arange(3),
+        logits_indices=torch.arange(3),
+        num_computed_prefill_tokens_np=np.array([1, 0, 1]),
+        num_scheduled_tokens=np.ones(3, dtype=int),
+        prefill_len_np=np.array([2, 2, 2]),
+    )
+    sample = scoring_v2.make_patched_scoring_sample(lambda *_: "native")
+    result, counts, _ = sample(runner, hidden_states, batch, None)
+    assert result.sampled_token_ids.tolist() == [[3], [2], [0]]
+    assert counts.tolist() == [1, 0, 1]
+    torch.testing.assert_close(projected[0], hidden_states[[0, 2]])
+    expected = torch.stack((hidden_states[0, [3, 0]], hidden_states[2].log_softmax(0)[[0, 2]]))
+    torch.testing.assert_close(result.logprobs_tensors.logprobs[[0, 2], 1:], expected)
+
+    scoring_v2.update_scoring_requests(
+        runner,
+        SimpleNamespace(
+            finished_req_ids={"a", "b"}, preempted_req_ids={"c"}, scheduled_new_reqs=[]
+        ),
+    )
+    assert sample(runner, hidden_states, batch, None) == "native"
+
+
+def test_align_chunk_materializes_state_at_the_cache_boundary():
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(coordinator=SimpleNamespace(scheduler_block_size=16)),
+        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode="align"),
+        has_mamba_layers=True,
+    )
+    split = _split_at_boundary(lambda _scheduler, _request, count, *_: count)
+    prompt = request(100)
+    prompt.num_computed_tokens = 0
+    assert split(scheduler, prompt, 112) == 96
+    assert split(scheduler, prompt, 70, num_new_local_computed_tokens=64) == 32
+    assert split(scheduler, prompt, 16, num_new_local_computed_tokens=96) == 16
+
+    retain = _keep_scoring_checkpoint(lambda _coordinator, _request: (111,))
+    coordinator = scheduler.kv_cache_manager.coordinator
+    assert retain(coordinator, prompt) == (111, 96)
+    assert retain(coordinator, request(0)) == (111,)
+
+
+def test_scoring_dispatch_ratio_is_work_conserving():
+    assert [select_lane(True, True, streak) for streak in range(4)] == [
+        "hit",
+        "hit",
+        "hit",
+        "miss",
+    ]
+    assert select_lane(True, False, 3) == "hit"
+    assert select_lane(False, True, 0) == "miss"

@@ -87,6 +87,8 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
 
     @wraps(original_reset)
     def patched_reset_prefix_cache(self, *args, **kwargs):
+        if getattr(self, "_scoring_dispatch_pending", False):
+            return False
         reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
         from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
 
@@ -123,7 +125,10 @@ def apply_scheduler_patch():
         has_gr_cleanup_work,
         install_gr_scheduler_methods,
     )
+    from vllm_gr.v1.scoring.cache_policy import install_scoring_cache_policy
+    from vllm_gr.v1.scoring.scheduler import schedule_scoring
 
+    install_scoring_cache_policy(Scheduler)
     install_gr_scheduler_methods(Scheduler)
 
     if not getattr(Scheduler.has_requests, "_gr_retirement_work", False):
@@ -131,6 +136,10 @@ def apply_scheduler_patch():
 
         @wraps(original_has_requests)
         def has_requests(self):
+            if getattr(self, "_scoring_dispatch_pending", False):
+                # EngineCore already owns the in-flight batch. Drain its
+                # receipt before submitting more work against the cache index.
+                return False
             return original_has_requests(self) or has_gr_cleanup_work(self)
 
         setattr(has_requests, "_gr_retirement_work", True)
@@ -250,7 +259,7 @@ def apply_scheduler_patch():
         setattr(self, _GR_SCHEDULE_PATCH_DEPTH_ATTR, schedule_patch_depth + 1)
         try:
             with gr_admission(self):
-                output = _original_schedule(self, throttle_prefills=throttle_prefills)
+                output = schedule_scoring(self, _original_schedule, throttle_prefills)
 
             gr_stages = {}
             sessions = getattr(self, "_gr_v1_sessions", {})
@@ -485,6 +494,29 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
+        from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR, prefix_receipt
+
+        dispatch = getattr(scheduler_output, SCORING_DISPATCH_ATTR, None)
+        if dispatch is not None:
+            prefix_outputs = {}
+            if dispatch.prefix is not None:
+                # The suffix receipt fences both stages on the same stream.
+                prefix_outputs = _original_update(
+                    self, dispatch.prefix, prefix_receipt(dispatch.prefix)
+                )
+            result = _original_update(self, scheduler_output, model_runner_output, *args, **kwargs)
+            for client, prefix_output in prefix_outputs.items():
+                if client not in result:
+                    result[client] = prefix_output
+                    continue
+                suffix_output = result[client]
+                suffix_output.outputs[:0] = prefix_output.outputs
+                if prefix_output.finished_requests:
+                    suffix_output.finished_requests = (
+                        suffix_output.finished_requests or set()
+                    ) | prefix_output.finished_requests
+            self._scoring_dispatch_pending = False
+            return result
 
         retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
@@ -559,8 +591,12 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
 def validate_scheduler_patch() -> str | None:
     from vllm.v1.core.sched.scheduler import Scheduler
 
+    from vllm_gr.v1.scoring.cache_policy import scoring_cache_policy_installed
+
     if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False) and getattr(
         Scheduler.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False
     ):
-        return None
+        if scoring_cache_policy_installed(Scheduler):
+            return None
+        return "Native scoring cache hook is missing"
     return "Scheduler Beam dispatch or completion hook is missing"

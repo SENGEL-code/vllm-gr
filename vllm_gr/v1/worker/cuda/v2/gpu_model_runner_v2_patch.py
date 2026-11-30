@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""ModelRunner V2 GPU wrappers for beam_search (persistent GR stage path).
+"""CUDA ModelRunner V2 hooks for persistent Beam Search and Native Scoring.
 
 The V2 runner (``vllm.v1.worker.gpu.model_runner.GPUModelRunner``) replaces the
 V1 ``_prepare_inputs``/``_bookkeeping_sync``/``_sample`` trio with
@@ -13,11 +13,13 @@ been removed, so this module installs only the slim hook set:
   legacy beam_data rejection), preserving ordinary native execution.
 - ``sample_tokens``: stage bypass (``stage_runner.pending`` → the stage
   runner's own constraint sampling); ordinary frames fall through to the
-  native sampler.
+  native sampling and delivery pipeline.
+- ``sample``: native scoring reads selected logits at the final prompt
+  position; all other requests use the native sampler.
 - ``prepare_inputs``: guarded single- and multi-request GR Prefill specialization;
   unsupported inputs fall through to the native V2 InputBatch builder.
 - ``add_requests``: guarded GR Prefill registration without unused native
-  sampler initialization/refresh; other dispatches retain native behavior.
+  sampler initialization/refresh, plus tracking for native scoring requests.
 - ``load_model``/``shutdown``: canonical Constraint Backend + shared CUDA
   postprocess workspace wiring.
 
@@ -63,6 +65,12 @@ from vllm_gr.v1.worker.model_runner_contracts import (
 from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
     make_shutdown_with_constraint_backend,
+)
+from vllm_gr.v1.worker.scoring_v2 import (
+    execute_scoring_dispatch,
+    make_patched_scoring_sample,
+    scoring_sample_installed,
+    update_scoring_requests,
 )
 
 logger = init_logger(__name__)
@@ -146,7 +154,9 @@ def make_patched_execute_model_v2(
                 "configure gr.beam_width or unset VLLM_USE_V2_MODEL_RUNNER"
             )
 
-        return _orig_execute_model(self, scheduler_output, *args, **kwargs)
+        return execute_scoring_dispatch(
+            self, _orig_execute_model, scheduler_output, *args, **kwargs
+        )
 
     @wraps(_orig_execute_model)
     def patched_execute_model_v2(
@@ -220,8 +230,12 @@ def make_patched_add_requests_v2(
     @wraps(_orig_add_requests)
     def patched_add_requests(self: Any, scheduler_output: Any) -> Any:
         if try_add_gr_prefill_requests(self, scheduler_output):
-            return None
-        return _orig_add_requests(self, scheduler_output)
+            result = None
+        else:
+            result = _orig_add_requests(self, scheduler_output)
+
+        update_scoring_requests(self, scheduler_output)
+        return result
 
     setattr(patched_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, True)
     return patched_add_requests
@@ -360,6 +374,7 @@ def _apply_v2_runner_patches() -> None:
 
     for runner_name, runner_type in discover_worker_runners():
         runner_class = cast(Any, runner_type)
+        runner_class.sample = make_patched_scoring_sample(runner_class.sample)
         if is_worker_runner_v2_patched(runner_class):
             install_runner_lifecycle(runner_class, V2_RUNNER, prepare="prepare_inputs")
             continue
@@ -425,8 +440,10 @@ def install() -> None:
 def is_patched(runner_class: type) -> bool:
     from vllm_gr.v1.worker.runner_lifecycle import has_runner_lifecycle
 
-    return is_worker_runner_v2_patched(runner_class) and has_runner_lifecycle(
-        runner_class, V2_RUNNER
+    return (
+        is_worker_runner_v2_patched(runner_class)
+        and has_runner_lifecycle(runner_class, V2_RUNNER)
+        and scoring_sample_installed(runner_class)
     )
 
 

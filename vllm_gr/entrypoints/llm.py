@@ -4,7 +4,7 @@
 """Offline vLLM entry point with persistent GR Beam Search V1 execution."""
 
 import gc
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
 
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from vllm_gr.entrypoints.beam_search.protocol import BeamSearchFrontend
     from vllm_gr.outputs import CompactBeamSearchOutput
+    from vllm_gr.v1.scoring import ScoringOutputType, ScoringRequest, ScoringResult
 
 logger = init_logger("vllm_gr.entrypoints.gr")
 
@@ -202,6 +203,18 @@ class GRLLM(LLM):
             list["BeamSearchOutput"] | list["CompactBeamSearchOutput"],
             run_beam_search(self._create_beam_search_client(), call),
         )
+
+    def score_batch(
+        self,
+        items: Sequence["ScoringRequest"],
+        readout_token_ids: Sequence[int],
+        *,
+        output_type: "ScoringOutputType" = "raw_logits",
+    ) -> list["ScoringResult"]:
+        """Score the next token at the last prompt position in input order."""
+        from vllm_gr.v1.scoring.offline import run_score_batch
+
+        return run_score_batch(self, items, readout_token_ids, output_type)
 
     def _create_beam_search_client(self) -> "BeamSearchFrontend":
         """Create the offline A2 request/session adapter."""

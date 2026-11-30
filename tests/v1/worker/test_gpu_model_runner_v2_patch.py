@@ -87,17 +87,18 @@ def test_apply_v2_runner_patches_stamps_markers(
         def capture_model(self, *, profile_only: bool = False) -> int:
             return 0
 
-    native_methods = {name: getattr(Runner, name) for name in ("sample", "finish_requests")}
+    native_sample = Runner.sample
+    native_finish_requests = Runner.finish_requests
     constraint_load = Mock(wraps=v2.make_load_model_with_constraint_backend)
     monkeypatch.setattr(v2, "make_load_model_with_constraint_backend", constraint_load)
     monkeypatch.setattr(v2, "discover_worker_runners", lambda: (("GPUModelRunnerV2", Runner),))
     v2._apply_v2_runner_patches()
     assert constraint_load.call_args.kwargs["prepare_backend"] is v2._warmup_constraint_backend
 
-    # Input preparation/registration have guarded GR specializations; native
-    # sampling and request retirement remain unchanged.
+    # The scoring hook delegates ordinary batches to the native sampler.
     assert getattr(Runner.execute_model, _patch_contracts._WORKER_EXECUTE_PATCH_MARKER, False)
-    assert all(getattr(Runner, name) is method for name, method in native_methods.items())
+    assert getattr(Runner.sample, "__wrapped__", None) is native_sample
+    assert Runner.finish_requests is native_finish_requests
     assert getattr(
         Runner.sample_tokens, _patch_contracts._WORKER_V2_SAMPLE_TOKENS_PATCH_MARKER, False
     )
