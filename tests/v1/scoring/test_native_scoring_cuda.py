@@ -22,7 +22,10 @@ from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
 @pytest.mark.gpu_test
 @pytest.mark.model_test
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
-def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_scheduling):
+@pytest.mark.parametrize("cache_mode", ["state", "kvbd"])
+def test_native_scoring_resumes_at_declared_hybrid_boundary(
+    monkeypatch, async_scheduling, cache_mode
+):
     model = os.environ.get("VLLM_GR_SCORING_TEST_MODEL")
     if not model or not torch.cuda.is_available():
         pytest.skip("Set VLLM_GR_SCORING_TEST_MODEL to a local Qwen3.5-2B checkpoint on CUDA")
@@ -43,6 +46,7 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_s
             "candidate_width": None,
             "prefill_graph_enabled": False,
             "scoring_gdn_slots": 64,
+            "scoring_gdn_cache_mode": cache_mode,
         },
         enforce_eager=True,
         block_size=16,
@@ -68,12 +72,19 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_s
             attention_tensor, state_tensor = config.kv_cache_tensors
             state_pages = config.kv_cache_groups[1].kv_cache_spec
             assert state_pages.page_size_bytes == state_pages.state_content_size_bytes
-            assert state_tensor.size == 65 * 18 * state_pages.state_content_size_bytes
+            working_slots = 5 if cache_mode == "kvbd" else 65
+            assert state_tensor.size == working_slots * 18 * state_pages.state_content_size_bytes
             storages = {
                 cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes()
                 for cache in runner.kv_caches
             }
             assert sorted(storages.values()) == sorted([attention_tensor.size, state_tensor.size])
+            if cache_mode == "kvbd":
+                payload = config.kvbd_storage
+                assert payload.conv.shape[:2] == (18, 65)
+                assert sum(t.nbytes for t in payload.inputs) == (
+                    config.kvbd_layout.bytes_per_token * config.num_blocks * 16
+                )
             execute = runner.execute_model
 
             def record_dispatch(output, *args, **kwargs):
@@ -190,6 +201,18 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_s
         replay = llm.score_batch([ScoringRequest(prompt_a, len(prompt_a))], labels)[0]
         assert replay.cached_prefix_len == boundary
 
+        if cache_mode == "kvbd":
+            normalized = llm.score_batch(
+                [ScoringRequest(prompt_b, len(prefix))], labels, output_type="logprobs"
+            )[0]
+            uncached = llm.score_batch([ScoringRequest(prompt_b)], labels, output_type="logprobs")[
+                0
+            ]
+            torch.testing.assert_close(
+                torch.tensor(normalized.values), torch.tensor(uncached.values), atol=0.18, rtol=0
+            )
+            return
+
         params = SamplingParams(
             temperature=0,
             max_tokens=1,
@@ -215,8 +238,14 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(monkeypatch, async_s
 @pytest.mark.l3
 @pytest.mark.gpu_test
 @pytest.mark.model_test
-@pytest.mark.parametrize("exact_tokens", [False, True], ids=["padded", "exact"])
-def test_scoring_replays_packed_token_buckets_with_variable_rows(monkeypatch, exact_tokens):
+@pytest.mark.parametrize(
+    ("exact_tokens", "cache_mode"),
+    [(False, "state"), (True, "state"), (False, "kvbd")],
+    ids=["padded", "exact", "padded-kvbd"],
+)
+def test_scoring_replays_packed_token_buckets_with_variable_rows(
+    monkeypatch, exact_tokens, cache_mode
+):
     model = os.environ.get("VLLM_GR_SCORING_TEST_MODEL")
     if not model or not torch.cuda.is_available():
         pytest.skip("Set VLLM_GR_SCORING_TEST_MODEL to a local Qwen3.5-2B checkpoint on CUDA")
@@ -226,7 +255,7 @@ def test_scoring_replays_packed_token_buckets_with_variable_rows(monkeypatch, ex
     # Exercise capture and replay in a fresh CUDA worker process, matching
     # service startup and isolating process-wide native graph state.
     process = multiprocessing.get_context("spawn").Process(
-        target=_run_packed_scoring_gpu, args=(model, exact_tokens)
+        target=_run_packed_scoring_gpu, args=(model, exact_tokens, cache_mode)
     )
     process.start()
     try:
@@ -238,7 +267,7 @@ def test_scoring_replays_packed_token_buckets_with_variable_rows(monkeypatch, ex
             process.join()
 
 
-def _run_packed_scoring_gpu(model, exact_tokens):
+def _run_packed_scoring_gpu(model, exact_tokens, cache_mode):
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 
     buckets = [64, 128, 256, 384, 640, 896, 1024]
@@ -253,6 +282,7 @@ def _run_packed_scoring_gpu(model, exact_tokens):
                 "beam_width": None,
                 "candidate_width": None,
                 "scoring_gdn_slots": 64,
+                "scoring_gdn_cache_mode": cache_mode,
                 "scoring_token_buckets": buckets,
                 "scoring_graph_mode": "piecewise",
                 "scoring_graph_exact_tokens": exact_tokens,
@@ -351,3 +381,183 @@ def _run_packed_scoring_gpu(model, exact_tokens):
             atol=0.18,
             rtol=0,
         )
+
+
+@pytest.mark.l3
+@pytest.mark.gpu_test
+@pytest.mark.model_test
+def test_full_kvbd_graph_refreshes_prefix_page_indices(monkeypatch):
+    model = os.environ.get("VLLM_GR_SCORING_TEST_MODEL")
+    if not model or not torch.cuda.is_available():
+        pytest.skip("Set VLLM_GR_SCORING_TEST_MODEL to a local Qwen3.5-2B checkpoint on CUDA")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    process = multiprocessing.get_context("spawn").Process(
+        target=_run_full_kvbd_page_rebind, args=(model,)
+    )
+    process.start()
+    try:
+        process.join(timeout=120)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
+def _run_full_kvbd_page_rebind(model):
+    from vllm_gr.v1.worker import scoring_v2
+
+    rng = random.Random(40)
+    boundary = 128
+    batches = []
+    for _ in range(2):
+        prefix = [rng.randrange(100, 10_000) for _ in range(boundary)]
+        batches.append(
+            [
+                ScoringRequest(prefix + [rng.randrange(100, 10_000) for _ in range(size)], boundary)
+                for size in (80, 112)
+            ]
+        )
+
+    with GRLLM(
+        model=model,
+        gr={
+            "beam_width": None,
+            "candidate_width": None,
+            "scoring_gdn_slots": 64,
+            "scoring_gdn_cache_mode": "kvbd",
+            "scoring_token_buckets": [128, 192, 256],
+            "scoring_graph_warmup_shapes": [[192]],
+        },
+        max_model_len=512,
+        max_num_batched_tokens=512,
+        max_num_seqs=4,
+        block_size=16,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        mamba_cache_mode="align",
+        gpu_memory_utilization=0.25,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        async_scheduling=False,
+    ) as llm:
+
+        def score(batch):
+            return llm.score_batch(batch, [32, 33, 34, 35])
+
+        single_token_hits = [
+            ScoringRequest(batch[0].input_ids[: boundary + 1], boundary) for batch in batches
+        ]
+        mixed_token_hits = [
+            [
+                single_token_hits[0],
+                ScoringRequest(batches[1][0].input_ids[: boundary + length], boundary),
+            ]
+            for length in (17, 23)
+        ]
+        wide_hit = ScoringRequest(
+            batches[0][0].input_ids[:boundary]
+            + batches[0][0].input_ids[boundary:]
+            + batches[0][1].input_ids[boundary:],
+            boundary,
+        )
+        with pytest.MonkeyPatch.context() as scoped:
+            scoped.setattr(scoring_v2, "can_capture_scoring_backbone", lambda _: False)
+            references = [
+                score([ScoringRequest(item.input_ids) for item in batch]) for batch in batches
+            ]
+            single_token_reference = score(
+                [ScoringRequest(request.input_ids) for request in single_token_hits]
+            )
+            mixed_token_references = [
+                score([ScoringRequest(item.input_ids) for item in batch])
+                for batch in mixed_token_hits
+            ]
+            wide_reference = score([ScoringRequest(wide_hit.input_ids)])[0]
+
+        runner = (
+            llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+        )
+        graphs = runner._gr_scoring_backbone[1]
+        first_replays = graphs.replays
+        first = score(batches[0])
+        assert graphs.replays - first_replays == 2
+
+        key = next(key for key in graphs.graphs if key[0] == 128 and key[-1] is not None)
+        live, graph = graphs.graphs[key]
+        destinations = live[-1][1]
+        first_page_indices = destinations.tolist()
+
+        before = graphs.replays
+        second = score(batches[1])
+        assert graphs.replays - before == 2
+        assert graphs.graphs[key][1] is graph
+        assert destinations.tolist() != first_page_indices
+
+        for batch, cold, reference in zip(batches, (first, second), references, strict=True):
+            before = graphs.replays
+            warm = score(batch)
+            assert graphs.replays - before == 1
+            assert [item.cached_prefix_len for item in cold] == [0, boundary]
+            assert [item.cached_prefix_len for item in warm] == [boundary, boundary]
+            for result in (cold, warm):
+                torch.testing.assert_close(
+                    torch.tensor([item.values for item in result]),
+                    torch.tensor([item.values for item in reference]),
+                    atol=0.1875,
+                    rtol=0,
+                )
+
+        if graphs.row_capacity is not None:
+            # 1 x 192 and 80 + 112 also have different FLA chunk counts.
+            # Both should replay the same fixed token and row capacity graph.
+            graph_keys = set(graphs.graphs)
+            before = graphs.replays
+            wide = score([wide_hit])[0]
+            assert wide.cached_prefix_len == boundary
+            assert graphs.replays - before == 1
+            assert set(graphs.graphs) == graph_keys
+            torch.testing.assert_close(
+                torch.tensor(wide.values),
+                torch.tensor(wide_reference.values),
+                atol=0.1875,
+                rtol=0,
+            )
+
+        # A batch of one-token hits uses the recurrent kernel's exact shape,
+        # even when the first configured prefill bucket is much larger.
+        before = graphs.replays
+        warm = score(single_token_hits)
+        assert graphs.replays - before == 1
+        assert [item.cached_prefix_len for item in warm] == [boundary, boundary]
+        short_key = next(key for key in graphs.graphs if key[:2] == (2, 2))
+        short_graph = graphs.graphs[short_key][1]
+        reversed_warm = score(single_token_hits[::-1])
+        assert graphs.replays - before == 2
+        assert graphs.graphs[short_key][1] is short_graph
+        torch.testing.assert_close(
+            torch.tensor([row.values for row in warm + reversed_warm]),
+            torch.tensor(
+                [row.values for row in single_token_reference + single_token_reference[::-1]]
+            ),
+            atol=0.1875,
+            rtol=0,
+        )
+
+        before = graphs.replays
+        first_mixed = score(mixed_token_hits[0])
+        mixed_graph_keys = set(graphs.graphs)
+        second_mixed = score(mixed_token_hits[1])
+        assert graphs.replays - before == 2
+        assert set(graphs.graphs) == mixed_graph_keys
+        for result, reference in zip(
+            (first_mixed, second_mixed), mixed_token_references, strict=True
+        ):
+            assert [item.cached_prefix_len for item in result] == [boundary, boundary]
+            torch.testing.assert_close(
+                torch.tensor([row.values for row in result]),
+                torch.tensor([row.values for row in reference]),
+                atol=0.1875,
+                rtol=0,
+            )

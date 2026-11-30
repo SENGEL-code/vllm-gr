@@ -60,6 +60,7 @@ class DeploymentOptions:
     beam_batch_sizes: tuple[int, ...] = DEFAULT_BEAM_BATCH_SIZES
     prefill_kv_bound: int | None = None
     scoring_gdn_slots: int | None = None
+    scoring_gdn_cache_mode: str = "state"
     scoring_token_buckets: tuple[int, ...] | None = None
     scoring_graph_mode: str = "full"
     scoring_graph_exact_tokens: bool = False
@@ -88,6 +89,10 @@ class DeploymentOptions:
         return cls(**data)
 
     def __post_init__(self) -> None:
+        if self.scoring_gdn_cache_mode not in ("state", "kvbd"):
+            raise ValueError("gr.scoring_gdn_cache_mode must be 'state' or 'kvbd'")
+        if self.scoring_gdn_cache_mode == "kvbd" and self.scoring_gdn_slots is None:
+            raise ValueError("gr.scoring_gdn_cache_mode=kvbd requires gr.scoring_gdn_slots")
         if self.scoring_graph_mode not in ("full", "piecewise"):
             raise ValueError("gr.scoring_graph_mode must be 'full' or 'piecewise'")
         if self.beam_batch_sizes is None:

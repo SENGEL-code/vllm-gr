@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_gr.config import GRConfig
+from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
 from vllm_gr.v1.scoring.protocol import ScoringOutputType, parse_scoring_args
 from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
 from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs, can_capture_scoring_backbone
@@ -37,6 +38,9 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
         return forward(runner, output, *args, **kwargs)
 
     execute = partial(forward, runner)
+    kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
+    if kvbd is not None:
+        execute = partial(kvbd.execute, runner, execute)
 
     with scoring_graph_dispatch(runner):
         if dispatch.prefix is not None:
@@ -57,7 +61,9 @@ def scoring_graph_dispatch(runner: Any) -> Iterator[None]:
         and can_capture_scoring_backbone(runner)
     ):
         entry = getattr(runner, "_gr_scoring_backbone", None)
-        if entry is None or entry[0] is not manager:
+        kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
+        # Reinitializing either cache invalidates addresses recorded by the graph.
+        if entry is None or entry[0] is not manager or entry[1].kvbd is not kvbd:
             graphs = ScoringBackboneGraphs(
                 runner, settings.scoring_token_buckets, settings.scoring_graph_exact_tokens
             )

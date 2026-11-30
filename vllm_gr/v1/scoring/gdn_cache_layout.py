@@ -3,8 +3,9 @@
 
 """Plan and bind independent device allocations for paged KV and GDN state."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import wraps
+from typing import Any
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -18,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_gr.config import GRConfig
+from vllm_gr.v1.scoring.gdn_kvbd import KVBDLayout
 
 _LAYOUT_HOOK = "_gr_scoring_gdn_layout"
 
@@ -26,6 +28,8 @@ _LAYOUT_HOOK = "_gr_scoring_gdn_layout"
 class ScoringGDNCacheConfig(KVCacheConfig):
     gdn_num_blocks: int
     gdn_working_blocks: int
+    kvbd_layout: KVBDLayout | None = None
+    kvbd_storage: Any = field(default=None, init=False, repr=False)
 
 
 def _state_slots(config):
@@ -63,7 +67,9 @@ def _pool_page_bytes(group):
     return len(group.layer_names) * group.kv_cache_spec.page_size_bytes
 
 
-def _make_config(config, groups, attention_blocks, gdn_blocks, gdn_working_blocks):
+def _make_config(
+    config, groups, attention_blocks, gdn_blocks, gdn_working_blocks, kvbd_layout=None
+):
     layout = config.cache_config.get_resolved_kv_cache_layout()
     tensors = []
     for group, count in zip(groups, (attention_blocks, gdn_working_blocks), strict=True):
@@ -85,19 +91,34 @@ def _make_config(config, groups, attention_blocks, gdn_blocks, gdn_working_block
         prefix_cache_retention_interval=config.cache_config.prefix_cache_retention_interval,
         gdn_num_blocks=gdn_blocks,
         gdn_working_blocks=gdn_working_blocks,
+        kvbd_layout=kvbd_layout,
     )
 
 
 def _plan_cache(config, worker_specs, available_memory, slots):
     if slots < 3:
         raise ValueError("Independent GDN cache requires at least three usable state slots")
-    # Both pools reserve index zero.
+    # Both pools reserve index zero. In KVBD mode logical checkpoint IDs and
+    # request-local physical state indices have separate capacities.
     gdn_blocks = slots + 1
+    use_kvbd = GRConfig.from_vllm_config(config).deployment.scoring_gdn_cache_mode == "kvbd"
     worker_groups = [_cache_groups(specs) for specs in worker_specs]
-    page_counts = [
-        (memory - gdn_blocks * _pool_page_bytes(gdn)) // _pool_page_bytes(attention)
-        for (attention, gdn), memory in zip(worker_groups, available_memory, strict=True)
+    working_blocks = config.scheduler_config.max_num_seqs + 1 if use_kvbd else gdn_blocks
+    layouts = [
+        KVBDLayout.from_gdn_group(gdn, config) if use_kvbd else None for _, gdn in worker_groups
     ]
+    page_counts = []
+    for (attention, gdn), layout, memory in zip(
+        worker_groups, layouts, available_memory, strict=True
+    ):
+        fixed_bytes = working_blocks * _pool_page_bytes(gdn)
+        page_bytes = _pool_page_bytes(attention)
+        if layout is not None:
+            fixed_bytes += gdn_blocks * layout.conv_bytes_per_checkpoint
+            # KVBD uses its own backing storage. Reserve enough for every
+            # Attention page to become part of a published prefix.
+            page_bytes += attention.kv_cache_spec.block_size * layout.bytes_per_token
+        page_counts.append((memory - fixed_bytes) // page_bytes)
     attention_blocks = min(page_counts)
     override = config.cache_config.num_gpu_blocks_override
     if override is not None:
@@ -116,8 +137,8 @@ def _plan_cache(config, worker_specs, available_memory, slots):
             )
         config.model_config.max_model_len = token_capacity
     return [
-        _make_config(config, groups, attention_blocks, gdn_blocks, gdn_blocks)
-        for groups in worker_groups
+        _make_config(config, groups, attention_blocks, gdn_blocks, working_blocks, layout)
+        for groups, layout in zip(worker_groups, layouts, strict=True)
     ]
 
 
@@ -199,7 +220,12 @@ def install_gdn_cache_worker_layout():
         attention, state = config.kv_cache_tensors
         counts = (config.num_blocks, config.gdn_working_blocks)
         caches = {}
-        for tensor, count in zip((attention, state), counts, strict=True):
+        for index, (tensor, count) in enumerate(zip((attention, state), counts, strict=True)):
+            if index == 1 and config.kvbd_layout is not None:
+                from vllm_gr.v1.worker.gdn_kvbd_storage import KVBDStorage
+
+                storage = KVBDStorage(config, device)
+                config.kvbd_storage = storage
             pool = replace(config, num_blocks=count, kv_cache_tensors=[tensor])
             caches.update(native_allocate(pool, device, layout, kernel_block_sizes))
 

@@ -14,6 +14,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from .cache_policy import aligned_scoring_boundary, scoring_boundary
+from .gdn_kvbd import attach_kvbd_rows
 from .graph_policy import scoring_graph_token_cap
 
 if TYPE_CHECKING:
@@ -184,7 +185,12 @@ def schedule_scoring(
     had_running = bool(running)
     queue = scheduler.skipped_waiting or scheduler.waiting
     head = running[0] if running else queue.peek_request() if queue else None
+    cache = getattr(scheduler, "kv_cache_manager", None)
+    coordinator = getattr(cache, "coordinator", None)
+    use_kvbd = getattr(coordinator, "scoring_gdn_kvbd", False)
     if head is None or scoring_boundary(head) is None:
+        if head is not None and use_kvbd:
+            raise ValueError("GDN KVBD requires a scoring-only engine batch")
         return native_schedule(scheduler, throttle_prefills=throttle_prefills)
 
     def schedule(rows: list[_Row], excluded_running: list[_Row] | None = None) -> SchedulerOutput:
@@ -212,6 +218,9 @@ def schedule_scoring(
             scheduler._get_local_prefix_cache_hit = lookup
             with _visible_waiting(scheduler, ids):
                 output = native_schedule(scheduler, throttle_prefills=throttle_prefills)
+            if use_kvbd:
+                assert cache is not None
+                attach_kvbd_rows(cache, scheduler.requests, output)
             return output
         finally:
             scheduler._get_local_prefix_cache_hit = native_lookup

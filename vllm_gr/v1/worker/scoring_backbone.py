@@ -18,6 +18,7 @@ from vllm.forward_context import get_forward_context
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_gr.logger import init_logger
+from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
 
 logger = init_logger(__name__)
 
@@ -158,6 +159,7 @@ class ScoringBackboneGraphs:
         self.buckets = tuple(size for size in buckets if size <= runner.max_num_tokens)
         self.max_model_len = runner.vllm_config.model_config.max_model_len
         self.device = runner.device.type
+        self.kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
         self.exact_tokens = exact_tokens
         self.graphs = {}
         self.replays = 0
@@ -193,6 +195,7 @@ class ScoringBackboneGraphs:
         model = runner.model
         native_forward = model.forward
         native_prepare_attn = runner.model_state.prepare_attn
+        kvbd = self.kvbd
         bucket = None
         shape = None
         real_tokens = 0
@@ -261,6 +264,13 @@ class ScoringBackboneGraphs:
             key = (*shape, *gdn_layout)
             if single_token_rows:
                 key = (*key, "single_token_rows")
+            write_plan = kvbd.write_plan if kvbd is not None else None
+            if kvbd is not None:
+                # Prefix graphs capture writes using their own index tensors.
+                # Each replay refreshes the indices for its actual KV pages.
+                live = (*live, write_plan)
+                layout = None if write_plan is None else (write_plan[0].numel(), write_plan[2])
+                key = (*key, layout)
             entry = self.graphs.get(key)
             if entry is None:
                 context.attn_metadata = metadata
@@ -268,6 +278,8 @@ class ScoringBackboneGraphs:
                     graph = self.capture(native_forward, inputs, **self.capture_options)
                 finally:
                     context.attn_metadata = original_metadata
+                if write_plan is not None:
+                    kvbd.check_writes()
                 self.graphs[key] = (live, graph)
                 logger.info("Captured scoring backbone graph %s", key)
             else:
@@ -281,6 +293,10 @@ class ScoringBackboneGraphs:
                 for target, source in copies:
                     target.copy_(source, non_blocking=True)
             graph.replay(metadata)
+            if write_plan is not None:
+                # Capture checked every layer's write hook. Device replay
+                # executes those writes without reentering the Python hooks.
+                kvbd.written_layers = len(kvbd.layers)
             self.replays += 1
             return graph.output
 

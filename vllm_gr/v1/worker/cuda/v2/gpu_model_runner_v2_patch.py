@@ -39,6 +39,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
 from vllm_gr.v1.worker import gr_execution, gr_gc
 from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
     _BEAM_POSTPROCESS_LOAD_PATCH_MARKER,
@@ -212,9 +213,12 @@ def make_patched_prepare_inputs_v2(
         batch = try_prepare_gr_prefill_inputs_v2(
             self, scheduler_output, batch_req_state, batch_desc
         )
-        if batch is not None:
-            return batch
-        return _orig_prepare_inputs(self, scheduler_output, batch_req_state, batch_desc)
+        if batch is None:
+            batch = _orig_prepare_inputs(self, scheduler_output, batch_req_state, batch_desc)
+        kvbd = getattr(self, SCORING_KVBD_ATTR, None)
+        if kvbd is not None:
+            kvbd.prepare(scheduler_output, batch)
+        return batch
 
     setattr(patched_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, True)
     return patched_prepare_inputs
@@ -235,6 +239,9 @@ def make_patched_add_requests_v2(
             result = _orig_add_requests(self, scheduler_output)
 
         update_scoring_requests(self, scheduler_output)
+        kvbd = getattr(self, SCORING_KVBD_ATTR, None)
+        if kvbd is not None:
+            kvbd.restore(self, scheduler_output)
         return result
 
     setattr(patched_add_requests, _WORKER_V2_ADD_REQUESTS_PATCH_MARKER, True)
@@ -249,6 +256,10 @@ def make_patched_initialize_kv_cache_v2(original: Any) -> Any:
     @wraps(original)
     def initialize_kv_cache(self: Any, *args: Any, **kwargs: Any) -> Any:
         result = original(self, *args, **kwargs)
+        if getattr(getattr(self, "kv_cache_config", None), "kvbd_storage", None) is not None:
+            from vllm_gr.v1.worker.gdn_kvbd_storage import bind_kvbd_cache
+
+            bind_kvbd_cache(self)
         if _get_gr_config(self).beam_max_width is not None:
             from vllm_gr.v1.worker.cuda.v2.gpu_prefill_graph_runner_v2 import (
                 install_prefill_graph_manager_v2,

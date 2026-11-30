@@ -122,6 +122,15 @@ def install_gdn_slot_pool(scheduler_cls: type["Scheduler"]) -> None:
         ):
             raise RuntimeError("GDN slot pool and device allocation capacities must agree")
         partition_gdn_slots(self.kv_cache_manager, slots)
+        if kv_cache_config.kvbd_layout is not None:
+            coordinator = self.kv_cache_manager.coordinator
+            page_tokens = coordinator.scheduler_block_size
+            if page_tokens != kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size:
+                raise ValueError("GDN KVBD requires one Attention KV page per scheduler block")
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            if self.max_num_scheduled_tokens < page_tokens or 0 < threshold < page_tokens:
+                raise ValueError("GDN KVBD requires a prefill chunk budget of at least one KV page")
+            coordinator.scoring_gdn_kvbd = True
 
     setattr(initialize, _GDN_SLOT_HOOK, True)
     scheduler_cls.__init__ = initialize
