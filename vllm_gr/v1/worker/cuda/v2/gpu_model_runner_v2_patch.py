@@ -67,6 +67,7 @@ from vllm_gr.v1.worker.model_runner_patch import (
     make_load_model_with_constraint_backend,
     make_shutdown_with_constraint_backend,
 )
+from vllm_gr.v1.worker.scoring_attn_v2 import bind_scoring_output_batch
 from vllm_gr.v1.worker.scoring_v2 import (
     execute_scoring_dispatch,
     make_patched_scoring_sample,
@@ -219,6 +220,7 @@ def make_patched_prepare_inputs_v2(
         kvbd = getattr(self, SCORING_KVBD_ATTR, None)
         if kvbd is not None:
             kvbd.prepare(scheduler_output, batch)
+        bind_scoring_output_batch(self, batch, batch_desc)
         return batch
 
     setattr(patched_prepare_inputs, _WORKER_V2_PREPARE_PATCH_MARKER, True)

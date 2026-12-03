@@ -93,8 +93,8 @@ class DeploymentOptions:
             raise ValueError("gr.scoring_gdn_cache_mode must be 'state' or 'kvbd'")
         if self.scoring_gdn_cache_mode == "kvbd" and self.scoring_gdn_slots is None:
             raise ValueError("gr.scoring_gdn_cache_mode=kvbd requires gr.scoring_gdn_slots")
-        if self.scoring_graph_mode not in ("full", "piecewise"):
-            raise ValueError("gr.scoring_graph_mode must be 'full' or 'piecewise'")
+        if self.scoring_graph_mode not in ("full", "piecewise", "compile"):
+            raise ValueError("gr.scoring_graph_mode must be 'full', 'piecewise' or 'compile'")
         if self.beam_batch_sizes is None:
             object.__setattr__(self, "beam_batch_sizes", DEFAULT_BEAM_BATCH_SIZES)
         for key in (

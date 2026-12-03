@@ -536,3 +536,77 @@ def test_bound_attention_metadata_caps_max_query_len_for_dense_models():
     assert bound["l0"].max_query_len == 128
     assert bound["l0"].num_actual_tokens == 1024
     assert bound["l0"].max_seq_len == 2048
+
+
+def test_scoring_graph_mode_compile_keeps_inductor_without_cudagraph_padding():
+    from vllm.config.compilation import CompilationMode
+
+    native_args = SimpleNamespace(compilation_config=CompilationConfig(), enforce_eager=False)
+    gr = GRConfig(
+        deployment=DeploymentOptions(
+            scoring_token_buckets=(64, 256, 1024), scoring_graph_mode="compile"
+        )
+    )
+    configure_scoring_graphs(native_args, gr)
+    assert native_args.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert native_args.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+
+
+def test_ephemeral_suffix_skips_physical_kv_block_allocation():
+    from vllm_gr.v1.scoring.cache_policy import install_scoring_cache_policy
+
+    class _DummyScheduler:
+        def _mamba_block_aligned_split(self, *args, **kwargs):
+            return args[1]
+
+    install_scoring_cache_policy(_DummyScheduler)
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], attention)],
+    )
+    manager = KVCacheManager(
+        config,
+        max_model_len=128,
+        enable_caching=False,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    pool = manager.block_pool
+    attn_mgr = manager.coordinator.single_type_managers[0]
+    free_before = pool.get_num_free_blocks()
+    null_ref_before = pool.null_block.ref_cnt
+
+    req = SimpleNamespace(
+        request_id="ephem_req",
+        num_tokens=64,
+        num_prompt_tokens=64,
+        num_computed_tokens=0,
+        num_in_flight_tokens=0,
+        status=None,
+        block_hashes=[],
+        sampling_params=request(16).sampling_params,
+    )
+    # Allocate 16 prefix tokens normally (1 physical block), then 48 suffix tokens ephemerally!
+    prefix_blocks = manager.allocate_slots(req, 16)
+    assert prefix_blocks is not None
+    assert pool.get_num_free_blocks() == free_before - 1
+    req.num_computed_tokens = 16
+
+    attn_mgr._scoring_ephemeral_boundaries = {"ephem_req": 16}
+    try:
+        suffix_blocks = manager.allocate_slots(req, 48)
+    finally:
+        attn_mgr._scoring_ephemeral_boundaries = None
+
+    assert suffix_blocks is not None
+    # Zero physical blocks were consumed for the 48-token suffix!
+    assert pool.get_num_free_blocks() == free_before - 1
+    assert suffix_blocks.get_block_ids() == ([0, 0, 0],)
+
+    manager.free(req)
+    assert pool.get_num_free_blocks() == free_before
+    assert pool.null_block.ref_cnt == null_ref_before
+
+

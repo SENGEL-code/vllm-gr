@@ -43,6 +43,14 @@ def configure_scoring_graphs(native_args: "EngineArgs", gr: "GRConfig") -> None:
         native_args.compilation_config = compilation
         return
 
+    if gr.deployment.scoring_graph_mode == "compile":
+        # Decouple TorchInductor operator fusion from fixed-bucket CUDA graphs:
+        # keep dynamic-shape VLLM_COMPILE fusion enabled without bucket padding.
+        compilation.mode = CompilationMode.VLLM_COMPILE
+        compilation.cudagraph_mode = CUDAGraphMode.NONE
+        native_args.compilation_config = compilation
+        return
+
     if compilation.cudagraph_mode not in (None, CUDAGraphMode.PIECEWISE):
         raise ValueError("gr.scoring_graph_mode=piecewise requires PIECEWISE native graphs")
 

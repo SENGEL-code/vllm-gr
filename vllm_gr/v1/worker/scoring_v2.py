@@ -23,6 +23,7 @@ from vllm_gr.config import GRConfig
 from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
 from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, ScoringOutputType, parse_scoring_args
 from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
+from vllm_gr.v1.worker.scoring_attn_v2 import scoring_output_pass_context
 from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs, can_capture_scoring_backbone
 
 if TYPE_CHECKING:
@@ -57,7 +58,8 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
 
         if kvbd is not None:
             return kvbd.execute(runner, base_execute, output, *args, **kwargs)
-        return base_execute(output, *args, **kwargs)
+        with scoring_output_pass_context(runner, dispatch):
+            return base_execute(output, *args, **kwargs)
 
 
 @contextmanager
@@ -433,6 +435,8 @@ def _score_prefill(
     )
     submitted_end = batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens
     completed = np.flatnonzero(submitted_end >= batch.prefill_len_np)
+    pruned = bool(getattr(runner, "_gr_last_forward_pruned", False))
+    runner._gr_last_forward_pruned = False
 
     logprobs_tensors = None
     if completed.size:
@@ -448,7 +452,10 @@ def _score_prefill(
             active_readouts = [readouts[i] for i in completed]
 
         modes = [r.output_type for r in active_readouts]
-        final_hidden = hidden_states[final_positions]
+        if pruned:
+            final_hidden = hidden_states.index_select(0, rows) if rows is not None else hidden_states
+        else:
+            final_hidden = hidden_states[final_positions]
         values = None
         if all(mode == "raw_logits" for mode in modes):
             values = _compute_selected_raw_logits(runner, final_hidden, active_ids, active_readouts)

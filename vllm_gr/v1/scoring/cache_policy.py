@@ -134,9 +134,74 @@ def _split_at_boundary(original):
     return split
 
 
+def _ephemeral_count_blocks(original):
+    @wraps(original)
+    def get_num_blocks_to_allocate(
+        self,
+        request_id,
+        num_tokens,
+        new_computed_blocks,
+        total_computed_tokens,
+        num_local_computed_tokens,
+        num_tokens_main_model,
+        apply_admission_cap=False,
+    ):
+        ephemeral = getattr(self, "_scoring_ephemeral_boundaries", None)
+        if ephemeral is not None and request_id in ephemeral:
+            cap = ephemeral[request_id]
+            num_tokens = min(num_tokens, cap)
+            num_tokens_main_model = min(num_tokens_main_model, cap)
+        return original(
+            self,
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+        )
+
+    setattr(get_num_blocks_to_allocate, _SCORING_CACHE_HOOK, True)
+    return get_num_blocks_to_allocate
+
+
+def _ephemeral_alloc_blocks(original):
+    @wraps(original)
+    def allocate_new_blocks(self, request_id, num_tokens, num_tokens_main_model):
+        ephemeral = getattr(self, "_scoring_ephemeral_boundaries", None)
+        if ephemeral is None or request_id not in ephemeral:
+            return original(self, request_id, num_tokens, num_tokens_main_model)
+
+        cap = ephemeral[request_id]
+        allocated = original(
+            self,
+            request_id,
+            min(num_tokens, cap),
+            min(num_tokens_main_model, cap),
+        )
+        req_blocks = self.req_to_blocks[request_id]
+        num_required = (num_tokens + self.block_size - 1) // self.block_size
+        missing = num_required - len(req_blocks)
+        if missing <= 0:
+            return allocated
+
+        null_blk = self._null_block
+        null_blk.ref_cnt += missing
+        pad_blocks = [null_blk] * missing
+        req_blocks.extend(pad_blocks)
+        if getattr(self, "_record_new_block_ids", False):
+            self.new_block_ids.extend([null_blk.block_id] * missing)
+        return allocated + pad_blocks
+
+    setattr(allocate_new_blocks, _SCORING_CACHE_HOOK, True)
+    return allocate_new_blocks
+
+
 def install_scoring_cache_policy(scheduler_cls) -> None:
     from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator, KVCacheCoordinator
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     for cls in (KVCacheCoordinator, HybridKVCacheCoordinator):
         if not getattr(cls.cache_blocks, _SCORING_CACHE_HOOK, False):
@@ -147,6 +212,14 @@ def install_scoring_cache_policy(scheduler_cls) -> None:
         )
     if not getattr(KVCacheManager.get_computed_blocks, _SCORING_CACHE_HOOK, False):
         KVCacheManager.get_computed_blocks = _cap_lookup(KVCacheManager.get_computed_blocks)
+    if not getattr(FullAttentionManager.get_num_blocks_to_allocate, _SCORING_CACHE_HOOK, False):
+        FullAttentionManager.get_num_blocks_to_allocate = _ephemeral_count_blocks(
+            FullAttentionManager.get_num_blocks_to_allocate
+        )
+    if not getattr(FullAttentionManager.allocate_new_blocks, _SCORING_CACHE_HOOK, False):
+        FullAttentionManager.allocate_new_blocks = _ephemeral_alloc_blocks(
+            FullAttentionManager.allocate_new_blocks
+        )
     if not getattr(scheduler_cls._mamba_block_aligned_split, _SCORING_CACHE_HOOK, False):
         scheduler_cls._mamba_block_aligned_split = _split_at_boundary(
             scheduler_cls._mamba_block_aligned_split

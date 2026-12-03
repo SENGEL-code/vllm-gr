@@ -3,12 +3,14 @@
 
 """Dispatch scoring prefill stages through the native scheduler."""
 
+import os
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
@@ -31,6 +33,8 @@ _Lane = Literal["hit", "miss"]
 class ScoringDispatch:
     lane: _Lane
     prefix: SchedulerOutput | None = None
+    ephemeral_boundaries: dict[str, int] | None = None
+    prefix_group_keys: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +208,83 @@ def _visible_waiting(scheduler: "Scheduler", request_ids: tuple[str, ...]):
         yield
     finally:
         scheduler.waiting, scheduler.skipped_waiting = waiting, skipped
+
+
+def _ephemeral_suffix_plan(
+    scheduler: "Scheduler",
+    wave_rows: list[_Row],
+    *,
+    force_suffix_split: bool,
+) -> tuple[dict[str, int] | None, dict[str, Any] | None]:
+    if not wave_rows:
+        return None, None
+    vllm_cfg = getattr(scheduler, "vllm_config", None)
+    if vllm_cfg is None or getattr(scheduler, "has_mamba_layers", True):
+        return None, None
+    if (
+        vllm_cfg.device_config.device_type != "cuda"
+        or getattr(vllm_cfg.model_config, "is_hybrid", False)
+        or getattr(vllm_cfg.cache_config, "cache_dtype", "auto") != "auto"
+        or vllm_cfg.parallel_config.decode_context_parallel_size != 1
+        or vllm_cfg.parallel_config.prefill_context_parallel_size != 1
+        or vllm_cfg.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        or os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH") == "1"
+    ):
+        return None, None
+
+    cache = scheduler.kv_cache_manager
+    managers = getattr(cache.coordinator, "single_type_managers", ())
+    if (
+        len(managers) != 1
+        or type(managers[0]).__name__ != "FullAttentionManager"
+        or getattr(managers[0].kv_cache_spec, "sliding_window", None) is not None
+    ):
+        return None, None
+
+    running_set = set(getattr(scheduler, "running", ()))
+    total_suffix = 0
+    max_suffix = 0
+    max_boundary = 0
+    min_boundary = wave_rows[0].boundary
+    for r in wave_rows:
+        eff_computed = r.request.num_computed_tokens if r.request in running_set else r.computed
+        if eff_computed != r.boundary:
+            return None, None
+        suf = r.request.num_prompt_tokens - r.boundary
+        if suf <= 0:
+            return None, None
+        total_suffix += suf
+        max_suffix = max(max_suffix, suf)
+        max_boundary = max(max_boundary, r.boundary)
+        min_boundary = min(min_boundary, r.boundary)
+
+    if not force_suffix_split and max_boundary > 0:
+        return None, None
+    if total_suffix > scheduler.max_num_scheduled_tokens:
+        return None, None
+    long_thresh = (
+        getattr(getattr(scheduler, "scheduler_config", None), "long_prefill_token_threshold", 0)
+        or 0
+    )
+    if 0 < long_thresh < max_suffix:
+        return None, None
+
+    if max_boundary == 0:
+        return {r.request.request_id: 0 for r in wave_rows}, None
+
+    if min_boundary <= 0 or not cache.enable_caching:
+        return None, None
+
+    group_keys = {r.request.request_id: _prefix_key(scheduler, r) for r in wave_rows}
+    if any(k is None for k in group_keys.values()):
+        return None, None
+    unique_groups = len(set(group_keys.values()))
+    min_req_boundary = 64 if (unique_groups == 1 and len(wave_rows) >= 8) else 128
+    if len(wave_rows) < unique_groups * 2 or max_boundary < min_req_boundary:
+        return None, None
+
+    boundaries = {r.request.request_id: r.boundary for r in wave_rows}
+    return boundaries, group_keys
 
 
 def _pin_hits(
@@ -408,6 +489,8 @@ def schedule_scoring(
             # the next frame. Its suffix waits until the checkpoint is ready.
             output = prefix
             prefix = None
+            ephemeral_boundaries = None
+            prefix_group_keys = None
         else:
             ready_followers = []
             follower_memo: dict[Any, tuple[Any, int, int]] | None = (
@@ -434,12 +517,29 @@ def schedule_scoring(
                         replace(row, computed=hit, blocks=blocks, shared_prefix_boundary=junction)
                     )
             _pin_hits(pins, scheduler, ready_followers, pinned_chains)
-            # Running producers advance into the suffix through the native
-            # running list. Only waiting suffix rows and followers can join.
-            output = schedule(
-                suffixes + ready_followers,
-                force_prefix_split=force_suffix_split,
+            all_suffix_rows = leaders + suffixes + ready_followers
+            ephemeral_boundaries, prefix_group_keys = _ephemeral_suffix_plan(
+                scheduler,
+                all_suffix_rows,
+                force_suffix_split=force_suffix_split,
             )
+            attn_mgr = (
+                scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+                if ephemeral_boundaries is not None
+                else None
+            )
+            if attn_mgr is not None:
+                attn_mgr._scoring_ephemeral_boundaries = ephemeral_boundaries
+            try:
+                # Running producers advance into the suffix through the native
+                # running list. Only waiting suffix rows and followers can join.
+                output = schedule(
+                    suffixes + ready_followers,
+                    force_prefix_split=force_suffix_split,
+                )
+            finally:
+                if attn_mgr is not None:
+                    attn_mgr._scoring_ephemeral_boundaries = None
             if prefix is not None and not output.total_num_scheduled_tokens:
                 # Empty native passes can carry control messages. Prefix
                 # progress still has to be acknowledged exactly once.
@@ -456,7 +556,11 @@ def schedule_scoring(
             # Count dispatched hit batches even while the miss queue is empty.
             # A cold request arriving after three hits can take the next turn.
             scheduler._scoring_hit_streak = min(streak + 1, _HIT_BURST) if lane == "hit" else 0
-        setattr(output, SCORING_DISPATCH_ATTR, ScoringDispatch(lane, prefix))
+        setattr(
+            output,
+            SCORING_DISPATCH_ATTR,
+            ScoringDispatch(lane, prefix, ephemeral_boundaries, prefix_group_keys),
+        )
     elif in_flight > 0:
         scheduler._scoring_async_stalled = True
     return output
