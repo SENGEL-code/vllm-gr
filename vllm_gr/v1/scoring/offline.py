@@ -4,10 +4,13 @@
 """Submit a scoring batch through native prefill and V2 result delivery."""
 
 from collections.abc import Sequence
+from contextlib import suppress
+from itertools import count
+from time import time
 from typing import TYPE_CHECKING
 
-from vllm.inputs import TokensPrompt
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.engine import EngineCoreRequest
 
 from .protocol import (
     SCORING_ARGS_KEY,
@@ -20,6 +23,8 @@ from .protocol import (
 
 if TYPE_CHECKING:
     from vllm_gr.entrypoints.llm import GRLLM
+
+_SCORE_BATCH_SEQ = count(1)
 
 
 def run_score_batch(
@@ -47,49 +52,104 @@ def run_score_batch(
         raise RuntimeError("Drain pending engine requests before submitting a scoring batch")
 
     vocab_size = llm.model_config.get_vocab_size()
+    max_model_len = config.model_config.max_model_len
     labels = validate_token_ids(readout_token_ids, vocab_size, "readout_token_ids")
-    if len(set(labels)) != len(labels):
+    num_labels = len(labels)
+    if len(set(labels)) != num_labels:
         raise ValueError("readout_token_ids must be unique")
 
-    prompts: list[TokensPrompt] = []
-    params: list[SamplingParams] = []
-    for item in items:
+    batch_seq = next(_SCORE_BATCH_SEQ)
+    arrival = time()
+    core_requests: list[EngineCoreRequest] = []
+    id_to_index: dict[str, int] = {}
+    params_by_boundary: dict[int, SamplingParams] = {}
+    for index, item in enumerate(items):
         tokens = validate_token_ids(item.input_ids, vocab_size, "input_ids")
-        extra_args = {
-            SCORING_ARGS_KEY: {
-                "cacheable_prefix_len": item.cacheable_prefix_len,
-                "output_type": output_type,
-            }
-        }
-        parse_scoring_args(extra_args, len(tokens))
-        prompts.append(TokensPrompt(prompt_token_ids=tokens))
+        if len(tokens) >= max_model_len:
+            raise ValueError(
+                f"Scoring prompt length {len(tokens)} exceeds max_model_len - 1 ({max_model_len - 1})"
+            )
+        boundary = item.cacheable_prefix_len
+        if type(boundary) is not int or not 0 <= boundary <= len(tokens):
+            raise ValueError("cacheable_prefix_len must be in [0, len(input_ids)]")
 
-        # Reuse the native request and response transport. The V2 worker
-        # supplies one terminal readout at the end of prefill, so max_tokens=1
-        # completes the request before an autoregressive step can be scheduled.
-        params.append(
-            SamplingParams(
+        # Share immutable SamplingParams per boundary and submit directly to
+        # EngineCore, bypassing renderer, deepcopy, and Logprob dict creation.
+        sampling = params_by_boundary.get(boundary)
+        if sampling is None:
+            extra_args = {
+                SCORING_ARGS_KEY: {
+                    "cacheable_prefix_len": boundary,
+                    "output_type": output_type,
+                }
+            }
+            parse_scoring_args(extra_args, len(tokens))
+            sampling = SamplingParams(
                 max_tokens=1,
                 temperature=0,
                 detokenize=False,
                 ignore_eos=True,
                 output_kind=RequestOutputKind.FINAL_ONLY,
-                logprobs=len(labels),
+                logprobs=num_labels,
                 logprob_token_ids=labels,
                 extra_args=extra_args,
             )
-        )
+            params_by_boundary[boundary] = sampling
 
-    results = []
-    for output in llm.generate(prompts, params, use_tqdm=False):
-        step_logprobs = output.outputs[0].logprobs
-        if not step_logprobs or len(step_logprobs) != 1:
-            raise RuntimeError("Native scoring did not return a single readout")
-
-        row = step_logprobs[0]
-        results.append(
-            ScoringResult(
-                tuple(row[token].logprob for token in labels), output.num_cached_tokens or 0
+        req_id = f"_gr_score_{batch_seq}_{index}"
+        id_to_index[req_id] = index
+        core_requests.append(
+            EngineCoreRequest(
+                request_id=req_id,
+                prompt_token_ids=tokens,
+                mm_features=None,
+                sampling_params=sampling,
+                pooling_params=None,
+                arrival_time=arrival,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
             )
         )
-    return results
+
+    engine = llm.llm_engine
+    engine_core = engine.engine_core
+    if getattr(engine, "should_execute_dummy_batch", False):
+        engine.should_execute_dummy_batch = False
+        engine_core.execute_dummy_batch()
+
+    total = len(core_requests)
+    values: list[tuple[float, ...] | None] = [None] * total
+    cached_lens = [0] * total
+    remaining = total
+    try:
+        for req in core_requests:
+            engine_core.add_request(req)
+
+        while remaining > 0:
+            batch_out = engine_core.get_output()
+            for out in batch_out.outputs:
+                idx = id_to_index.get(out.request_id)
+                if idx is None:
+                    continue
+                if out.prefill_stats is not None and out.prefill_stats.num_cached_tokens:
+                    cached_lens[idx] = out.prefill_stats.num_cached_tokens
+                if out.finished:
+                    lp = out.new_logprobs
+                    if lp is None or len(lp.logprobs) != 1:
+                        raise RuntimeError("Native scoring did not return a single readout")
+                    # Worker _transport_tensors places [terminal, *labels] in exact order.
+                    row_vals = lp.logprobs[0]
+                    values[idx] = tuple(row_vals[1 : 1 + num_labels].tolist())
+                    remaining -= 1
+    except BaseException:
+        pending = [req_id for req_id, idx in id_to_index.items() if values[idx] is None]
+        if pending:
+            with suppress(RuntimeError, OSError):
+                engine_core.abort_requests(pending)
+        raise
+
+    return [
+        ScoringResult(vals, cached_lens[i])  # type: ignore[arg-type]
+        for i, vals in enumerate(values)
+    ]

@@ -21,7 +21,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_gr.config import GRConfig
 from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
-from vllm_gr.v1.scoring.protocol import ScoringOutputType, parse_scoring_args
+from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, ScoringOutputType, parse_scoring_args
 from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
 from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs, can_capture_scoring_backbone
 
@@ -37,17 +37,20 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
     if dispatch is None:
         return forward(runner, output, *args, **kwargs)
 
-    execute = partial(forward, runner)
+    base_execute = partial(forward, runner)
     kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
-    if kvbd is not None:
-        execute = partial(kvbd.execute, runner, execute)
 
     with scoring_graph_dispatch(runner):
         if dispatch.prefix is not None:
-            execute(dispatch.prefix, *args, **kwargs)
+            if kvbd is not None:
+                kvbd.execute(runner, base_execute, dispatch.prefix, *args, **kwargs)
+            else:
+                base_execute(dispatch.prefix, *args, **kwargs)
             advance_scoring_prefix(runner)
 
-        return execute(output, *args, **kwargs)
+        if kvbd is not None:
+            return kvbd.execute(runner, base_execute, output, *args, **kwargs)
+        return base_execute(output, *args, **kwargs)
 
 
 @contextmanager
@@ -156,19 +159,104 @@ def update_scoring_requests(runner: Any, scheduler_output: SchedulerOutput) -> N
     runner._gr_scoring_requests = scoring
 
 
-def _transport_token_ids(
+def try_add_scoring_requests_v2(worker: Any, scheduler_output: SchedulerOutput) -> bool:
+    """Register scoring requests without unused V2 sampler state or full cached-prefix H2D."""
+    new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+    if not new_reqs:
+        return False
+    if (
+        getattr(worker, "adaptive_verification", None) is not None
+        or getattr(worker, "pooling_runner", None) is not None
+        or getattr(worker, "encoder_cache", None) is not None
+        or getattr(worker, "lora_config", None) is not None
+        or not getattr(worker, "is_last_pp_rank", True)
+        or not hasattr(worker, "req_states")
+        or not hasattr(worker, "block_tables")
+    ):
+        return False
+    for req in new_reqs:
+        params = getattr(req, "sampling_params", None)
+        if (
+            params is None
+            or not params.extra_args
+            or SCORING_ARGS_KEY not in params.extra_args
+            or params.prompt_logprobs is not None
+            or getattr(req, "mm_features", None)
+            or getattr(req, "lora_request", None) is not None
+            or getattr(req, "prefill_token_ids", None) is None
+        ):
+            return False
+
+    states = worker.req_states
+    kvbd = getattr(worker, SCORING_KVBD_ATTR, None)
+    p_logprobs = getattr(worker, "prompt_logprobs_worker", None)
+    for req in new_reqs:
+        req_id = req.req_id
+        worker._remove_request(req_id)
+        prompt_len = req.prompt_len
+        all_tokens = req.prefill_token_ids
+        prefill_len = len(all_tokens)
+        num_computed = req.num_computed_tokens
+        max_tokens = req.sampling_params.max_tokens
+
+        req_idx = states.free_indices.pop()
+        states.req_id_to_index[req_id] = req_idx
+        states.index_to_req_id[req_idx] = req_id
+        states.max_seq_len[req_idx] = prompt_len + max_tokens
+        states.prompt_len.np[req_idx] = prompt_len
+        states.prefill_len.np[req_idx] = prefill_len
+        states.total_len.stage_write_elem(req_idx, prefill_len)
+        if num_computed > 0 and kvbd is None:
+            states.all_token_ids.stage_write(req_idx, num_computed, all_tokens[num_computed:])
+        else:
+            states.all_token_ids.stage_write(req_idx, 0, all_tokens)
+        states.num_computed_prefill_tokens[req_idx] = num_computed
+        states.num_computed_tokens_np[req_idx] = num_computed
+        states.num_computed_tokens.stage_write_elem(req_idx, num_computed)
+        states.draft_tokens[req_idx].zero_()
+
+        worker.model_state.add_request(req_idx, req)
+        worker.block_tables.append_block_ids(req_idx, req.block_ids, overwrite=True)
+        worker.lora_state.add_request(req_id, req_idx, req.lora_request)
+        if p_logprobs is not None:
+            p_logprobs.add_request(req_id, req_idx, req.sampling_params)
+
+    states.apply_staged_writes()
+    worker.model_state.apply_staged_writes()
+    return True
+
+
+def _transport_tensors(
     runner: Any, readouts: Sequence[_Readout], device: torch.device
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    count = len(readouts)
     labels = readouts[0].token_ids
     if all(readout.token_ids == labels for readout in readouts):
-        # The same scoring labels are often used across batches. Keep one
-        # row on the worker to avoid copying it from the host after a replay.
+        # The same scoring labels are often used across batches. Pre-populate
+        # contiguous device buffers up to runner capacity to avoid per-step casts.
         key = tuple(labels)
+        capacity = max(count, int(getattr(runner, "max_num_reqs", count) or count))
         cached = getattr(runner, "_gr_scoring_label_row", None)
-        if cached is None or cached[0] != key or cached[1].device != device:
-            cached = key, torch.tensor([labels[0], *labels], dtype=torch.int64, device=device)
+        if (
+            cached is None
+            or cached[0] != key
+            or cached[1].device != device
+            or cached[1].shape[0] < capacity
+        ):
+            row = [labels[0], *labels]
+            ids_i64 = (
+                torch.tensor(row, dtype=torch.int64, device=device)
+                .unsqueeze(0)
+                .repeat(capacity, 1)
+                .contiguous()
+            )
+            ids_i32 = ids_i64.to(torch.int32).contiguous()
+            term_i32 = ids_i32[:, :1].contiguous()
+            ranks = torch.ones(capacity, dtype=torch.int64, device=device)
+            cached = (key, ids_i64, ids_i32, term_i32, ranks)
             runner._gr_scoring_label_row = cached
-        return cached[1].expand(len(readouts), -1)
+        _, ids_i64, ids_i32, term_i32, ranks = cached
+        return ids_i64[:count], ids_i32[:count], term_i32[:count], ranks[:count]
 
     width = max(len(readout.token_ids) for readout in readouts)
     rows = []
@@ -181,7 +269,120 @@ def _transport_token_ids(
         padding = [terminal] * (width - len(labels))
         rows.append([terminal, *labels, *padding])
 
-    return torch.tensor(rows, dtype=torch.int64, device=device)
+    ids_i64 = torch.tensor(rows, dtype=torch.int64, device=device)
+    ids_i32 = ids_i64.to(torch.int32)
+    term_i32 = ids_i32[:, :1].contiguous()
+    ranks = torch.ones(count, dtype=torch.int64, device=device)
+    return ids_i64, ids_i32, term_i32, ranks
+
+
+def _transport_token_ids(
+    runner: Any, readouts: Sequence[_Readout], device: torch.device
+) -> torch.Tensor:
+    return _transport_tensors(runner, readouts, device)[0]
+
+
+def _find_scoring_lm_head(runner: Any) -> tuple[Any, Any] | None:
+    parallel = getattr(runner, "parallel_config", None)
+    if getattr(parallel, "tensor_parallel_size", 1) != 1:
+        return None
+    vllm_config = getattr(runner, "vllm_config", None)
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return None
+    model = getattr(runner, "model", None)
+    if model is None:
+        return None
+    from vllm_gr.ops.sliced_logits import is_supported_unquantized_lm_head
+
+    for owner in (model, getattr(model, "language_model", None)):
+        if owner is None:
+            continue
+        lm_head = getattr(owner, "lm_head", None)
+        processor = getattr(owner, "logits_processor", None)
+        weight = getattr(lm_head, "weight", None)
+        if (
+            lm_head is not None
+            and processor is not None
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and is_supported_unquantized_lm_head(lm_head)
+            and type(processor).__name__ == "LogitsProcessor"
+            and not getattr(processor, "logits_as_input", False)
+            and weight.shape[0] >= int(getattr(processor, "org_vocab_size", 0))
+        ):
+            return lm_head, processor
+    return None
+
+
+def _apply_processor_post(logits: torch.Tensor, processor: Any) -> torch.Tensor:
+    scale = float(getattr(processor, "scale", 1.0))
+    if scale != 1.0:
+        logits = logits * scale
+    soft_cap = getattr(processor, "soft_cap", None)
+    if soft_cap is not None:
+        logits = torch.tanh(logits / soft_cap) * soft_cap
+    return logits
+
+
+def _compute_selected_raw_logits(
+    runner: Any,
+    hidden: torch.Tensor,
+    active_ids: torch.Tensor,
+    readouts: Sequence[_Readout],
+) -> torch.Tensor | None:
+    pair = _find_scoring_lm_head(runner)
+    if pair is None:
+        return None
+    lm_head, processor = pair
+    weight = lm_head.weight
+    bias = getattr(lm_head, "bias", None)
+    head_dtype = getattr(processor, "head_dtype", None) or weight.dtype
+    x = hidden.to(head_dtype) if hidden.dtype != head_dtype else hidden
+
+    labels = readouts[0].token_ids
+    if all(r.token_ids == labels for r in readouts):
+        key = tuple(labels)
+        cached = getattr(lm_head, "_gr_scoring_selected_head", None)
+        if cached is None or cached[0] != key or cached[1].device != weight.device:
+            idx = torch.tensor([labels[0], *labels], dtype=torch.int64, device=weight.device)
+            w_sub = weight.index_select(0, idx).detach().clone().contiguous()
+            b_sub = (
+                bias.index_select(0, idx).detach().clone().contiguous()
+                if isinstance(bias, torch.Tensor)
+                else None
+            )
+            cached = (key, w_sub, b_sub)
+            object.__setattr__(lm_head, "_gr_scoring_selected_head", cached)
+        _, w_sub, b_sub = cached
+        if w_sub.dtype != head_dtype:
+            w_sub = w_sub.to(head_dtype)
+        out = torch.nn.functional.linear(x, w_sub, b_sub)
+        return _apply_processor_post(out, processor).float()
+
+    unique_ids, inverse = torch.unique(active_ids, sorted=True, return_inverse=True)
+    if unique_ids.numel() > 2048:
+        return None
+    w_sub = weight.index_select(0, unique_ids)
+    if w_sub.dtype != head_dtype:
+        w_sub = w_sub.to(head_dtype)
+    b_sub = bias.index_select(0, unique_ids) if isinstance(bias, torch.Tensor) else None
+    out = torch.nn.functional.linear(x, w_sub, b_sub)
+    out = _apply_processor_post(out, processor)
+    return out.gather(1, inverse).float()
+
+
+_LOGSUMEXP_SLICE_COLS = 32768
+
+
+def _vocab_logsumexp(logits: torch.Tensor) -> torch.Tensor:
+    vocab = logits.shape[1]
+    if logits.dtype == torch.float32 or vocab <= _LOGSUMEXP_SLICE_COLS:
+        return torch.logsumexp(logits.float(), dim=1, keepdim=True)
+    parts = [
+        torch.logsumexp(logits[:, start : start + _LOGSUMEXP_SLICE_COLS].float(), dim=1)
+        for start in range(0, vocab, _LOGSUMEXP_SLICE_COLS)
+    ]
+    return torch.logsumexp(torch.stack(parts, dim=1), dim=1, keepdim=True)
 
 
 def _readout_values(
@@ -195,11 +396,11 @@ def _readout_values(
     # Use the model's entire effective vocabulary for normalization. The
     # transport columns only select which values are returned to the caller.
     if len(logprob_rows) == len(output_types):
-        values -= torch.logsumexp(logits.float(), dim=1, keepdim=True)
+        values -= _vocab_logsumexp(logits)
     elif logprob_rows:
         rows = torch.tensor(logprob_rows, dtype=torch.int64, device=logits.device)
-        denominators = torch.logsumexp(logits.index_select(0, rows).float(), dim=1)
-        values[rows] -= denominators[:, None]
+        denominators = _vocab_logsumexp(logits.index_select(0, rows))
+        values[rows] -= denominators
 
     return values
 
@@ -220,7 +421,9 @@ def _score_prefill(
         runner.req_states.prefill_len.gpu,
     )
 
-    token_ids = _transport_token_ids(runner, readouts, hidden_states.device)
+    token_ids, token_ids_i32, terminal_tokens, ranks = _transport_tensors(
+        runner, readouts, hidden_states.device
+    )
     submitted_end = batch.num_computed_prefill_tokens_np + batch.num_scheduled_tokens
     completed = np.flatnonzero(submitted_end >= batch.prefill_len_np)
 
@@ -229,27 +432,32 @@ def _score_prefill(
         # Only the final prompt chunk needs LM-head projection.
         final_positions = batch.logits_indices[: batch.num_reqs]
         active_ids = token_ids
+        active_readouts: Sequence[_Readout] = readouts
         rows = None
         if completed.size != batch.num_reqs:
             rows = torch.as_tensor(completed, device=hidden_states.device)
             final_positions = final_positions.index_select(0, rows)
             active_ids = token_ids.index_select(0, rows)
+            active_readouts = [readouts[i] for i in completed]
 
-        logits = runner.model.compute_logits(hidden_states[final_positions])
-        modes = [readouts[i].output_type for i in completed]
-        values = _readout_values(logits, active_ids, modes)
+        modes = [r.output_type for r in active_readouts]
+        final_hidden = hidden_states[final_positions]
+        values = None
+        if all(mode == "raw_logits" for mode in modes):
+            values = _compute_selected_raw_logits(runner, final_hidden, active_ids, active_readouts)
+        if values is None:
+            logits = runner.model.compute_logits(final_hidden)
+            values = _readout_values(logits, active_ids, modes)
         if rows is not None:
             # Restore the original V2 rows for partially completed batches.
             padded = values.new_zeros(token_ids.shape)
             padded.index_copy_(0, rows, values)
             values = padded
 
-        ranks = token_ids.new_ones(batch.num_reqs)
-        logprobs_tensors = LogprobsTensors(token_ids.to(torch.int32), values, ranks)
+        logprobs_tensors = LogprobsTensors(token_ids_i32, values, ranks)
 
     # The token completes single-step delivery only. It is never surfaced by
     # score_batch or used for an autoregressive model forward.
-    terminal_tokens = token_ids[:, :1].to(torch.int32)
     output = SamplerOutput(
         sampled_token_ids=terminal_tokens,
         logprobs_tensors=logprobs_tensors,

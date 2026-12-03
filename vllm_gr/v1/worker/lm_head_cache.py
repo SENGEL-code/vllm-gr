@@ -26,6 +26,8 @@ def _refresh_head_cache(head: Any, loaded_layer: Any) -> None:
             weight, ready = head._gr_unconstrained_head_layout
             weight.copy_(loaded_layer.weight.detach().T)
             ready.record(torch.cuda.current_stream(weight.device))
+        if hasattr(head, "_gr_scoring_selected_head"):
+            delattr(head, "_gr_scoring_selected_head")
 
 
 def install_lm_head_cache_reload_hooks(model: Any) -> None:

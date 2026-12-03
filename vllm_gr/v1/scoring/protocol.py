@@ -32,8 +32,13 @@ class ScoringResult:
 
 
 def validate_token_ids(ids: Sequence[int], vocab_size: int, name: str) -> list[int]:
-    tokens = list(ids)
-    if not tokens or any(type(token) is not int or not 0 <= token < vocab_size for token in tokens):
+    tokens = ids if isinstance(ids, list) else list(ids)
+    if (
+        not tokens
+        or set(map(type, tokens)) != {int}
+        or min(tokens) < 0
+        or max(tokens) >= vocab_size
+    ):
         raise ValueError(f"{name} must contain valid token IDs")
     return tokens
 

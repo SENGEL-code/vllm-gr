@@ -71,6 +71,7 @@ from vllm_gr.v1.worker.scoring_v2 import (
     execute_scoring_dispatch,
     make_patched_scoring_sample,
     scoring_sample_installed,
+    try_add_scoring_requests_v2,
     update_scoring_requests,
 )
 
@@ -233,7 +234,9 @@ def make_patched_add_requests_v2(
 
     @wraps(_orig_add_requests)
     def patched_add_requests(self: Any, scheduler_output: Any) -> Any:
-        if try_add_gr_prefill_requests(self, scheduler_output):
+        if try_add_gr_prefill_requests(self, scheduler_output) or try_add_scoring_requests_v2(
+            self, scheduler_output
+        ):
             result = None
         else:
             result = _orig_add_requests(self, scheduler_output)

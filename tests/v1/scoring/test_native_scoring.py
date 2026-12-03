@@ -21,9 +21,9 @@ from vllm_gr.v1.scoring.cache_policy import (
     _keep_scoring_checkpoint,
     _split_at_boundary,
 )
-from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
 from vllm_gr.v1.scoring.gdn_slots import partition_gdn_slots
 from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
+from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
 from vllm_gr.v1.scoring.scheduler import _make_wave, _Row, select_lane
 from vllm_gr.v1.worker import scoring_v2
 
@@ -289,3 +289,95 @@ def test_gdn_slot_capacity_and_reclamation_are_independent():
     leaders, followers, suffixes = _make_wave(scheduler, [_Row(item, 16, 0) for item in requests])
     assert [row.request for row in leaders] == requests[:2]
     assert not followers and not suffixes
+
+
+def test_raw_logits_slices_unquantized_lm_head_without_full_projection():
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    torch.manual_seed(7)
+    weight = torch.randn(256, 16, dtype=torch.float32)
+    bias = torch.randn(256, dtype=torch.float32)
+    lm_head = SimpleNamespace(weight=weight, bias=bias, quant_method=None)
+    processor = object.__new__(LogitsProcessor)
+    object.__setattr__(processor, "org_vocab_size", 256)
+    object.__setattr__(processor, "logits_as_input", False)
+    object.__setattr__(processor, "scale", 1.0)
+    object.__setattr__(processor, "soft_cap", None)
+    object.__setattr__(processor, "head_dtype", None)
+    full_calls = []
+
+    def fail_full_compute(_rows):
+        full_calls.append(1)
+        raise AssertionError("full compute_logits should be bypassed for raw_logits")
+
+    runner = SimpleNamespace(
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        vllm_config=SimpleNamespace(lora_config=None),
+        model=SimpleNamespace(
+            lm_head=lm_head, logits_processor=processor, compute_logits=fail_full_compute
+        ),
+    )
+    hidden = torch.randn(3, 16, dtype=torch.float32)
+    labels = [19, 3, 240, 88]
+    readouts = [scoring_v2._Readout(labels, "raw_logits") for _ in range(3)]
+    token_ids = scoring_v2._transport_token_ids(runner, readouts, hidden.device)
+    selected = scoring_v2._compute_selected_raw_logits(runner, hidden, token_ids, readouts)
+    assert selected is not None
+    assert not full_calls
+    expected_full = hidden @ weight.T + bias
+    torch.testing.assert_close(selected[:, 1:], expected_full[:, labels])
+
+
+def test_scoring_prefix_chain_memo_reuses_shared_prefix_across_distinct_suffixes():
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core import kv_cache_utils as upstream_kv
+
+    from vllm_gr.v1.core.kv_cache_utils import apply_kv_hash_memo_patch
+
+    apply_kv_hash_memo_patch()
+    upstream_kv.init_none_hash(sha256)
+    hasher = upstream_kv.get_request_block_hasher(16, sha256)
+    memo = upstream_kv.get_request_block_hasher._gr_chain_memo_entries
+    memo.clear()
+
+    prefix = list(range(10, 74))  # 64 tokens = 4 blocks
+    req_a = SimpleNamespace(
+        all_token_ids=prefix + list(range(100, 132)),
+        num_tokens=96,
+        num_prompt_tokens=96,
+        block_hashes=[],
+        mm_features=None,
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+        sampling_params=request(64).sampling_params,
+    )
+    req_b = SimpleNamespace(
+        all_token_ids=prefix + list(range(200, 232)),
+        num_tokens=96,
+        num_prompt_tokens=96,
+        block_hashes=[],
+        mm_features=None,
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+        sampling_params=request(64).sampling_params,
+    )
+    ref_req_b = SimpleNamespace(
+        all_token_ids=list(req_b.all_token_ids),
+        num_tokens=96,
+        num_prompt_tokens=96,
+        block_hashes=[],
+        mm_features=None,
+        lora_request=None,
+        cache_salt=None,
+        prompt_embeds=None,
+        sampling_params=None,
+    )
+    hashes_a = hasher(req_a)
+    assert len(memo) == 1
+    hashes_b = hasher(req_b)
+    assert len(memo) == 1  # Suffix variation did not add a second chain entry!
+    assert hashes_a[:4] == hashes_b[:4]
+    assert hashes_a[4:] != hashes_b[4:]
+    assert hashes_b == hasher(ref_req_b)

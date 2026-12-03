@@ -221,6 +221,57 @@ def _apply_block_hash_chain_memo_patch(kv_cache_utils) -> None:
             if num_full_blocks == 0:
                 return original_hasher(request)
 
+            from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
+
+            scoring_prefix_blocks = 0
+            extra_args = getattr(getattr(request, "sampling_params", None), "extra_args", None)
+            if extra_args and SCORING_ARGS_KEY in extra_args:
+                prompt_len = int(getattr(request, "num_prompt_tokens", num_tokens))
+                parsed = parse_scoring_args(extra_args, prompt_len)
+                if parsed is not None and parsed[0] > 0:
+                    aligned = min(parsed[0], prompt_len - 1)
+                    scoring_prefix_blocks = aligned // block_size
+
+            step = block_size * 8
+            if 0 < scoring_prefix_blocks < num_full_blocks:
+                # Scoring suffixes vary per candidate item and are never published.
+                # Memoize the shared prefix slice so sibling and warm items hit O(1)
+                # without evicting hot prefixes from the chain memo.
+                full_view = _token_bytes(request.all_token_ids[: num_full_blocks * block_size])
+                prefix_bytes = bytes(full_view[: scoring_prefix_blocks * step])
+                prefix_key = (caching_hash_fn, block_size, prefix_bytes)
+                prefix_hit = chain_memo.get(prefix_key)
+                if prefix_hit is not None:
+                    result = list(prefix_hit)
+                    parent_hash = result[-1]
+                else:
+                    result = []
+                    parent_hash = None
+                    prefix_view = memoryview(prefix_bytes)
+                    for start in range(0, len(prefix_view), step):
+                        parent_hash = kv_cache_utils.BlockHash(
+                            _hash_block_bytes(
+                                prefix_view[start : start + step],
+                                parent_hash or kv_cache_utils.NONE_HASH,
+                                None,
+                            )
+                        )
+                        result.append(parent_hash)
+                    if len(chain_memo) >= _CHAIN_MEMO_LIMIT:
+                        chain_memo.popitem(last=False)
+                    chain_memo[prefix_key] = list(result)
+
+                for start in range(scoring_prefix_blocks * step, len(full_view), step):
+                    parent_hash = kv_cache_utils.BlockHash(
+                        _hash_block_bytes(
+                            full_view[start : start + step],
+                            parent_hash or kv_cache_utils.NONE_HASH,
+                            None,
+                        )
+                    )
+                    result.append(parent_hash)
+                return result
+
             # Only the full-block prefix participates in hashing; trailing
             # partial-block tokens never reach hash_block_tokens.
             tokens = request.all_token_ids[: num_full_blocks * block_size]
@@ -239,7 +290,6 @@ def _apply_block_hash_chain_memo_patch(kv_cache_utils) -> None:
                 result = []
                 parent_hash = None
                 block_view = memoryview(token_bytes)
-                step = block_size * 8
                 for start in range(0, len(block_view), step):
                     parent_hash = kv_cache_utils.BlockHash(
                         _hash_block_bytes(
