@@ -27,6 +27,17 @@ class _LayoutChanged(ValueError):
     pass
 
 
+_DATACLASS_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+
+
+def _dataclass_field_names(cls: type) -> tuple[str, ...]:
+    cached = _DATACLASS_FIELDS_CACHE.get(cls)
+    if cached is None:
+        cached = tuple(field.name for field in fields(cls))
+        _DATACLASS_FIELDS_CACHE[cls] = cached
+    return cached
+
+
 def _replay_copies(target, source, copies, visited, host_updates):
     pair = (id(target), id(source))
     if pair in visited:
@@ -52,10 +63,10 @@ def _replay_copies(target, source, copies, visited, host_updates):
         return
 
     if is_dataclass(target):
-        names = [field.name for field in fields(target)]
+        names = _dataclass_field_names(type(target))
         # V2 Ascend attaches this field after the upstream builder returns.
         if hasattr(target, "non_spec_prefill_metadata"):
-            names.append("non_spec_prefill_metadata")
+            names = (*names, "non_spec_prefill_metadata")
         members = (
             (getattr(target, name), getattr(source, name))
             for name in names
@@ -85,8 +96,11 @@ def _bound_attention_metadata(
     *,
     cuda: bool,
     single_token_rows: bool,
+    query_cap: int | None = None,
     pad_gdn_chunks: bool = False,
+    chunk_buffers: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] | None = None,
 ):
+    effective_query_cap = bucket if query_cap is None else query_cap
     by_object = {}
     gdn_layout = []
     for layer, original in metadata.items():
@@ -95,8 +109,9 @@ def _bound_attention_metadata(
             bound = copy(original)
             if hasattr(bound, "max_query_len"):
                 # Attention reads real row lengths from device buffers or
-                # Ascend's updatable graph tasks.
-                bound.max_query_len = 1 if single_token_rows else bucket
+                # Ascend's updatable graph tasks. Cap max_query_len to a 128-tile
+                # ceiling on Dense CUDA so FA2 does not launch empty M-tiles.
+                bound.max_query_len = 1 if single_token_rows else effective_query_cap
                 if hasattr(bound, "max_seq_len"):
                     bound.max_seq_len = max_model_len
                 if cuda:
@@ -116,8 +131,8 @@ def _bound_attention_metadata(
                         "tot": programs,
                         "nums": None,
                         "mlist": None,
-                        "offsetlist": None,
                         "mlist_len": 0,
+                        "offsetlist": None,
                     }
                 indices = bound.chunk_indices
                 if isinstance(indices, torch.Tensor):
@@ -132,10 +147,21 @@ def _bound_attention_metadata(
                             raise _LayoutChanged
                         if missing:
                             # Extra FLA programs target an empty tile beyond
-                            # the first sequence. The variable-length kernels
-                            # mask token loads and stores outside that row.
-                            extra = indices.new_tensor([0, capacity]).expand(missing, -1)
-                            bound.chunk_indices = torch.cat((indices, extra))
+                            # the first sequence. Reuse a persistent buffer to
+                            # avoid per-step H2D staging and cat allocations.
+                            buf_key = (indices.device, indices.dtype, capacity)
+                            buf = chunk_buffers.get(buf_key) if chunk_buffers is not None else None
+                            if buf is None:
+                                buf = torch.empty(
+                                    (capacity, 2), dtype=indices.dtype, device=indices.device
+                                )
+                                if chunk_buffers is not None:
+                                    chunk_buffers[buf_key] = buf
+                            used = indices.shape[0]
+                            buf[:used].copy_(indices)
+                            buf[used:, 0].zero_()
+                            buf[used:, 1].fill_(capacity)
+                            bound.chunk_indices = buf
                     gdn_layout.append((bound.num_decodes, bound.chunk_indices.shape[0]))
             by_object[identity] = bound
     normalized = {layer: by_object[id(original)] for layer, original in metadata.items()}
@@ -164,15 +190,21 @@ class ScoringBackboneGraphs:
         self.graphs = {}
         self.replays = 0
         self.eager = 0
+        self._chunk_buffers: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+        self._write_plan_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.is_hybrid = bool(getattr(runner.vllm_config.model_config, "is_hybrid", False))
         self.row_capacity = None
         if self.device == "cuda":
-            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-                _resolve_gdn_prefill_backend,
-            )
-
-            _, backend = _resolve_gdn_prefill_backend(runner.vllm_config)
-            if backend == "triton":
+            if not self.is_hybrid:
                 self.row_capacity = runner.max_num_reqs
+            else:
+                from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+                    _resolve_gdn_prefill_backend,
+                )
+
+                _, backend = _resolve_gdn_prefill_backend(runner.vllm_config)
+                if backend == "triton":
+                    self.row_capacity = runner.max_num_reqs
 
         # V2 runs a single backbone at a time on its compute stream.
         # Keep graph outputs alive and share the pool for temporaries.
@@ -197,27 +229,39 @@ class ScoringBackboneGraphs:
         native_prepare_attn = runner.model_state.prepare_attn
         kvbd = self.kvbd
         bucket = None
+        query_cap = None
         shape = None
         real_tokens = 0
         single_token_rows = False
         padded_rows = False
 
         def dispatch(num_reqs, num_tokens, uniform_token_count, **kwargs):
-            nonlocal bucket, real_tokens, shape, single_token_rows, padded_rows
+            nonlocal bucket, query_cap, real_tokens, shape, single_token_rows, padded_rows
             descriptor = native_dispatch(num_reqs, num_tokens, uniform_token_count, **kwargs)
             real_tokens = num_tokens
             bucket = self._bucket(num_tokens)
+            query_cap = bucket
             padded_rows = False
             if bucket is None:
                 return descriptor
-            single_token_rows = kwargs.get("max_query_len") == 1
+            max_q = kwargs.get("max_query_len")
+            single_token_rows = max_q == 1
             if single_token_rows:
                 # A cached one-token suffix uses the recurrent decode kernel.
                 # Keep one real token per row and capture its exact shape.
                 bucket = num_tokens
-            elif self.row_capacity is not None:
-                num_reqs = self.row_capacity
-                padded_rows = True
+                query_cap = 1
+            else:
+                if self.row_capacity is not None:
+                    if not self.is_hybrid and num_reqs > 0:
+                        num_reqs = min(self.row_capacity, 1 << (num_reqs - 1).bit_length())
+                    else:
+                        num_reqs = self.row_capacity
+                    padded_rows = True
+                if self.device == "cuda" and not self.is_hybrid and max_q:
+                    # FA2 uses kBlockM=64 for head_dim=128; 64-token alignment
+                    # avoids launching empty M-tiles while bounding graph count.
+                    query_cap = min(bucket, ((int(max_q) + 63) // 64) * 64)
             shape = (bucket, num_reqs)
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
@@ -251,7 +295,9 @@ class ScoringBackboneGraphs:
                     self.max_model_len,
                     cuda=self.device == "cuda",
                     single_token_rows=single_token_rows,
+                    query_cap=query_cap,
                     pad_gdn_chunks=padded_rows,
+                    chunk_buffers=self._chunk_buffers,
                 )
             except _LayoutChanged:
                 self.eager += 1
@@ -264,8 +310,30 @@ class ScoringBackboneGraphs:
             key = (*shape, *gdn_layout)
             if single_token_rows:
                 key = (*key, "single_token_rows")
+            elif query_cap is not None and query_cap != bucket:
+                key = (*key, ("q", query_cap))
             write_plan = kvbd.write_plan if kvbd is not None else None
             if kvbd is not None:
+                if write_plan is not None and not self.exact_tokens:
+                    src_idx, dst_idx, first = write_plan
+                    written = src_idx.numel()
+                    if written < bucket:
+                        # Pad prefix writes to the bucket using reserved null
+                        # page 0 so varying prefix lengths share one graph.
+                        pair = self._write_plan_buffers.get(bucket)
+                        if pair is None or pair[0].device != src_idx.device:
+                            pair = (
+                                torch.empty(bucket, dtype=src_idx.dtype, device=src_idx.device),
+                                torch.empty(bucket, dtype=dst_idx.dtype, device=dst_idx.device),
+                            )
+                            self._write_plan_buffers[bucket] = pair
+                        src_buf, dst_buf = pair
+                        src_buf[:written].copy_(src_idx)
+                        src_buf[written:].fill_(src_idx[0])
+                        dst_buf[:written].copy_(dst_idx)
+                        dst_buf[written:].zero_()
+                        write_plan = (src_buf, dst_buf, first)
+                        kvbd.write_plan = write_plan
                 # Prefix graphs capture writes using their own index tensors.
                 # Each replay refreshes the indices for its actual KV pages.
                 live = (*live, write_plan)
@@ -316,10 +384,15 @@ class ScoringBackboneGraphs:
 def can_capture_scoring_backbone(runner) -> bool:
     config = runner.vllm_config
     parallel = config.parallel_config
-    # The captured backbone has no encoder, adapter, distributed or cache connector work.
+    is_hybrid = (
+        bool(getattr(config.model_config, "is_hybrid", False))
+        or config.model_config.hf_text_config.model_type == "qwen3_5"
+    )
+    # Full backbone capture targets Hybrid/GDN models with recurrent launch storms;
+    # Dense models avoid token-bucket padding and stream-captured cuBLAS slowdowns.
     return (
-        config.model_config.hf_config.model_type == "qwen3_5"
-        and getattr(config.model_config.multimodal_config, "language_model_only", False)
+        is_hybrid
+        and not getattr(runner, "is_encoder_decoder", False)
         and not config.model_config.enforce_eager
         and config.lora_config is None
         and config.kv_transfer_config is None

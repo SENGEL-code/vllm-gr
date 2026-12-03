@@ -51,6 +51,8 @@ class KVBDStorage:
         self.replay = replay_gdn_state
         self.write_plan = None
         self.written_layers = 0
+        self.live_leaders: dict[tuple[tuple[int, ...], int], int] = {}
+        self._pinned_scratch: dict[str, torch.Tensor] = {}
         self.inputs = tuple(
             torch.empty((layout.num_layers, tokens, *shape), device=device, dtype=dtype)
             for shape, dtype in (
@@ -106,28 +108,58 @@ class KVBDStorage:
         pages = np.asarray(row.attention_pages, dtype=np.int64)
         return pages[positions // self.page_size] * self.page_size + positions % self.page_size
 
+    def _h2d_int64(self, name: str, arr: np.ndarray) -> torch.Tensor:
+        dev_type = getattr(self.device, "type", str(self.device).split(":")[0])
+        if dev_type != "cuda":
+            return torch.from_numpy(arr).to(self.device, non_blocking=True)
+        needed = int(arr.size)
+        buf = self._pinned_scratch.get(name)
+        if buf is None or buf.numel() < needed:
+            cap = max(needed, 1024)
+            buf = torch.empty(cap, dtype=torch.int64, pin_memory=True)
+            self._pinned_scratch[name] = buf
+        view = buf[:needed]
+        view.numpy()[:] = arr
+        return view.to(self.device, non_blocking=True)
+
     def restore(self, runner, output):
         rows = getattr(output, SCORING_KVBD_ATTR, {})
         restored = {}
+        conv_dsts, conv_srcs = [], []
+        rec_dsts, rec_srcs = [], []
         for row in rows.values():
             if not row.restore_slot:
                 continue
             key = (row.attention_pages[: row.start // self.page_size], row.start)
+            working = runner.req_states.req_id_to_index[row.req_id] + 1
+            leader_working = self.live_leaders.get(key)
+            if leader_working is not None:
+                if working == leader_working:
+                    continue
+                for i, layer in enumerate(self.layers):
+                    conv, recurrent = layer.kv_cache
+                    conv_dsts.append(conv[working])
+                    conv_srcs.append(self.conv[i, row.restore_slot])
+                    rec_dsts.append(recurrent[working])
+                    rec_srcs.append(recurrent[leader_working])
+                continue
             if key not in restored:
                 # Batch siblings share the replay result, then continue with
                 # separate mutable recurrent states during suffix prefill.
-                positions = torch.from_numpy(self._positions(row, 0, row.start)).to(
-                    self.device, non_blocking=True
-                )
+                positions = self._h2d_int64("restore_pos", self._positions(row, 0, row.start))
                 restored[key] = self.replay(
                     *(payload.index_select(1, positions) for payload in self.inputs)
                 )
             state = restored[key]
-            working = runner.req_states.req_id_to_index[row.req_id] + 1
             for i, layer in enumerate(self.layers):
                 conv, recurrent = layer.kv_cache
-                conv[working].copy_(self.conv[i, row.restore_slot])
-                recurrent[working].copy_(state[i])
+                conv_dsts.append(conv[working])
+                conv_srcs.append(self.conv[i, row.restore_slot])
+                rec_dsts.append(recurrent[working])
+                rec_srcs.append(state[i])
+        if conv_dsts:
+            torch._foreach_copy_(conv_dsts, conv_srcs)
+            torch._foreach_copy_(rec_dsts, rec_srcs)
 
     def prepare(self, output, batch):
         self.write_plan = None
@@ -142,10 +174,12 @@ class KVBDStorage:
             sources.append(np.arange(offset, offset + row.write_tokens, dtype=np.int64))
             destinations.append(self._positions(row, row.start, row.start + row.write_tokens))
         if sources:
+            src_arr = np.concatenate(sources)
+            dst_arr = np.concatenate(destinations)
             self.write_plan = (
-                torch.from_numpy(np.concatenate(sources)).to(self.device, non_blocking=True),
-                torch.from_numpy(np.concatenate(destinations)).to(self.device, non_blocking=True),
-                int(sources[0][0]),
+                self._h2d_int64("write_src", src_arr),
+                self._h2d_int64("write_dst", dst_arr),
+                int(src_arr[0]),
             )
 
     def _write_cuda_layer(self, index, _module, _args, kwargs):
@@ -181,21 +215,45 @@ class KVBDStorage:
     def publish(self, runner, output):
         self.check_writes()
         rows = getattr(output, SCORING_KVBD_ATTR, {})
+        dsts, srcs = [], []
         for row in rows.values():
             if not row.save_slot:
                 continue
             working = runner.req_states.req_id_to_index[row.req_id] + 1
             for index, layer in enumerate(self.layers):
-                self.conv[index, row.save_slot].copy_(layer.kv_cache[0][working])
+                dsts.append(self.conv[index, row.save_slot])
+                srcs.append(layer.kv_cache[0][working])
+        if dsts:
+            torch._foreach_copy_(dsts, srcs)
+
+    def _record_live_leaders(self, runner, output) -> None:
+        self.live_leaders.clear()
+        rows = getattr(output, SCORING_KVBD_ATTR, {})
+        for row in rows.values():
+            if not row.write_tokens:
+                continue
+            end = row.start + row.write_tokens
+            if end % self.page_size != 0:
+                continue
+            working = runner.req_states.req_id_to_index.get(row.req_id)
+            if working is not None:
+                key = (row.attention_pages[: end // self.page_size], end)
+                self.live_leaders[key] = working + 1
 
     @torch.inference_mode()
-    def execute(self, runner, forward, output, *args, **kwargs):
+    def execute(
+        self, runner, forward, output, *args, retain_live_leaders: bool = False, **kwargs
+    ):
         try:
             result = forward(output, *args, **kwargs)
             self.publish(runner, output)
+            if retain_live_leaders:
+                self._record_live_leaders(runner, output)
             return result
         finally:
             self.write_plan = None
+            if not retain_live_leaders:
+                self.live_leaders.clear()
 
 
 def bind_kvbd_cache(runner):

@@ -43,7 +43,14 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
     with scoring_graph_dispatch(runner):
         if dispatch.prefix is not None:
             if kvbd is not None:
-                kvbd.execute(runner, base_execute, dispatch.prefix, *args, **kwargs)
+                kvbd.execute(
+                    runner,
+                    base_execute,
+                    dispatch.prefix,
+                    *args,
+                    retain_live_leaders=True,
+                    **kwargs,
+                )
             else:
                 base_execute(dispatch.prefix, *args, **kwargs)
             advance_scoring_prefix(runner)

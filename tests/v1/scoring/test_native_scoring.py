@@ -381,3 +381,92 @@ def test_scoring_prefix_chain_memo_reuses_shared_prefix_across_distinct_suffixes
     assert hashes_a[:4] == hashes_b[:4]
     assert hashes_a[4:] != hashes_b[4:]
     assert hashes_b == hasher(ref_req_b)
+
+
+def test_kvbd_cold_wave_broadcasts_leader_state_without_replay():
+    from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR, KVBDLayout, KVBDRow
+    from vllm_gr.v1.worker.gdn_kvbd_storage import KVBDStorage
+
+    layout = KVBDLayout(
+        num_layers=2,
+        key_shape=(2, 4),
+        value_shape=(2, 4),
+        conv_shape=(3, 8),
+        data_dtype=torch.float32,
+        conv_dtype_bytes=4,
+    )
+    config = SimpleNamespace(
+        kvbd_layout=layout,
+        num_blocks=8,
+        gdn_num_blocks=5,
+        kv_cache_groups=(
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
+            SimpleNamespace(
+                layer_names=["l0", "l1"],
+                kv_cache_spec=SimpleNamespace(dtypes=(torch.float32, torch.float32)),
+            ),
+        ),
+    )
+    storage = KVBDStorage(config, torch.device("cpu"))
+    storage.layers = tuple(
+        SimpleNamespace(
+            kv_cache=(torch.zeros(4, 3, 8), torch.zeros(4, 2, 4, 4)),
+        )
+        for _ in range(2)
+    )
+    replay_calls = []
+    storage.replay = lambda *_args: replay_calls.append(1)
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={"leader": 0, "f1": 1, "f2": 2})
+    )
+
+    # Simulate leader finishing Pass 1 in working slot 1 (req_index 0 + 1).
+    for idx, layer in enumerate(storage.layers):
+        layer.kv_cache[0][1].fill_(float(idx + 10))
+        layer.kv_cache[1][1].fill_(float(idx + 20))
+    prefix_out = SimpleNamespace()
+    setattr(
+        prefix_out,
+        SCORING_KVBD_ATTR,
+        {"leader": KVBDRow("leader", start=0, write_tokens=16, attention_pages=(1,), save_slot=2)},
+    )
+    storage.written_layers = 2
+    storage.publish(runner, prefix_out)
+    storage._record_live_leaders(runner, prefix_out)
+
+    suffix_out = SimpleNamespace()
+    setattr(
+        suffix_out,
+        SCORING_KVBD_ATTR,
+        {
+            "f1": KVBDRow("f1", start=16, write_tokens=0, attention_pages=(1, 2), restore_slot=2),
+            "f2": KVBDRow("f2", start=16, write_tokens=0, attention_pages=(1, 3), restore_slot=2),
+        },
+    )
+    storage.restore(runner, suffix_out)
+    assert not replay_calls
+    for idx, layer in enumerate(storage.layers):
+        for slot in (2, 3):
+            torch.testing.assert_close(
+                layer.kv_cache[0][slot], torch.full((3, 8), float(idx + 10))
+            )
+            torch.testing.assert_close(
+                layer.kv_cache[1][slot], torch.full((2, 4, 4), float(idx + 20))
+            )
+
+
+def test_bound_attention_metadata_caps_max_query_len_for_dense_models():
+    from vllm_gr.v1.worker.scoring_backbone import _bound_attention_metadata
+
+    meta = {"l0": SimpleNamespace(max_query_len=64, max_seq_len=704, num_actual_tokens=512)}
+    bound, _ = _bound_attention_metadata(
+        meta,
+        1024,
+        2048,
+        cuda=True,
+        single_token_rows=False,
+        query_cap=128,
+    )
+    assert bound["l0"].max_query_len == 128
+    assert bound["l0"].num_actual_tokens == 1024
+    assert bound["l0"].max_seq_len == 2048
