@@ -39,7 +39,10 @@ def _run_wave(engine, wave, shape, *, context=0, cache_salt=None):
         engine.add_request(*engine.preprocess_add_request(request))
 
     # Use the regular scheduler and keep these outputs inside EngineCore.
-    while engine.scheduler.has_requests():
+    batch_queue = getattr(engine, "batch_queue", None)
+    while engine.scheduler.has_requests() or (
+        batch_queue is not None and not batch_queue.empty()
+    ):
         _, model_executed = engine.step()
         engine.post_step(model_executed)
 

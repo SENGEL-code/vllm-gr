@@ -87,7 +87,9 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
 
     @wraps(original_reset)
     def patched_reset_prefix_cache(self, *args, **kwargs):
-        if getattr(self, "_scoring_dispatch_pending", False):
+        if int(getattr(self, "_scoring_in_flight", 0)) > 0 or getattr(
+            self, "_scoring_dispatch_pending", False
+        ):
             return False
         reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
         from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
@@ -141,9 +143,26 @@ def apply_scheduler_patch():
         @wraps(original_has_requests)
         def has_requests(self):
             if getattr(self, "_scoring_dispatch_pending", False):
-                # EngineCore already owns the in-flight batch. Drain its
-                # receipt before submitting more work against the cache index.
                 return False
+            in_flight = int(getattr(self, "_scoring_in_flight", 0))
+            if in_flight > 0:
+                async_enabled = bool(
+                    getattr(getattr(self, "scheduler_config", None), "async_scheduling", False)
+                )
+                max_in_flight = 2 if async_enabled else 1
+                if in_flight >= max_in_flight or getattr(self, "_scoring_async_stalled", False):
+                    return False
+                running = getattr(self, "running", ())
+                in_flight_done = sum(
+                    1 for req in running if req.num_computed_tokens >= req.num_prompt_tokens
+                )
+                unfinished = len(running) - in_flight_done
+                if unfinished > 0 or in_flight_done >= getattr(self, "max_num_running_reqs", 0):
+                    return False
+                if not getattr(self, "waiting", None) and not getattr(
+                    self, "skipped_waiting", None
+                ):
+                    return False
             return original_has_requests(self) or has_gr_cleanup_work(self)
 
         setattr(has_requests, "_gr_retirement_work", True)
@@ -154,6 +173,7 @@ def apply_scheduler_patch():
 
         @wraps(original_add_request)
         def patched_add_request(self, request):
+            self._scoring_async_stalled = False
             batch_request = getattr(request, "gr_batch_request", None)
             sessions = getattr(self, "_gr_v1_sessions", {})
             if (batch_request is None and sessions) or (
@@ -519,6 +539,8 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
                     suffix_output.finished_requests = (
                         suffix_output.finished_requests or set()
                     ) | prefix_output.finished_requests
+            self._scoring_in_flight = max(0, int(getattr(self, "_scoring_in_flight", 1)) - 1)
+            self._scoring_async_stalled = False
             self._scoring_dispatch_pending = False
             return result
 

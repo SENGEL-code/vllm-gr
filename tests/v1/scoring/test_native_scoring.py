@@ -455,6 +455,72 @@ def test_kvbd_cold_wave_broadcasts_leader_state_without_replay():
             )
 
 
+def test_interleaved_wave_packs_followers_past_overflowing_second_leader():
+    cache = SimpleNamespace(
+        coordinator=SimpleNamespace(),
+        enable_caching=True,
+        block_pool=SimpleNamespace(hash_block_size=16),
+    )
+    scheduler = SimpleNamespace(
+        kv_cache_manager=cache,
+        max_num_scheduled_tokens=2048,
+        max_num_running_reqs=8,
+        running=[],
+    )
+
+    def make_req(prefix_tag: int):
+        return SimpleNamespace(
+            num_prompt_tokens=704,
+            block_hashes=[bytes([prefix_tag])] * 44,
+        )
+
+    # Prefix A = 640 tokens, Prefix B = 640 tokens, graph_cap = 1024.
+    # A0 (640 prefix, 64 suffix) fits; B0 (640 prefix) overflows prefix_cap=1024,
+    # while A1 and A2 (0 additional prefix, 64 suffix each) still fit in Wave 1!
+    a0, b0, a1, a2 = make_req(1), make_req(2), make_req(1), make_req(1)
+    rows = [_Row(r, 640, 0) for r in (a0, b0, a1, a2)]
+    leaders, followers, suffixes = _make_wave(scheduler, rows, graph_cap=1024)
+    assert [r.request for r in leaders] == [a0]
+    assert [r.request for r in followers] == [a1, a2]
+    assert not suffixes
+
+
+def test_queue_rows_early_exits_once_hit_wave_is_full_within_burst_budget():
+    from vllm_gr.v1.scoring.scheduler import _queue_rows
+
+    lookups = 0
+
+    def get_computed_blocks(req):
+        nonlocal lookups
+        lookups += 1
+        is_hit = getattr(req, "is_hit", False)
+        return ("blocks", 64 if is_hit else 0, 0)
+
+    scheduler = SimpleNamespace(
+        max_num_running_reqs=4,
+        kv_cache_manager=SimpleNamespace(
+            enable_caching=True,
+            coordinator=SimpleNamespace(scheduler_block_size=16),
+            get_computed_blocks=get_computed_blocks,
+        ),
+    )
+    queue = []
+    for i in range(12):
+        r = request(64)
+        r.is_hit = i < 8
+        queue.append(r)
+
+    rows = _queue_rows(scheduler, queue, row_limit=4, hit_streak=0)
+    assert len(rows["hit"]) == 4
+    assert lookups == 4  # Stopped scanning as soon as the hit wave filled!
+
+    lookups = 0
+    rows_after_burst = _queue_rows(scheduler, queue, row_limit=4, hit_streak=3)
+    assert len(rows_after_burst["hit"]) == 4
+    assert len(rows_after_burst["miss"]) == 4
+    assert lookups == 12  # Scanned past hits to find misses when burst is exhausted!
+
+
 def test_bound_attention_metadata_caps_max_query_len_for_dense_models():
     from vllm_gr.v1.worker.scoring_backbone import _bound_attention_metadata
 
