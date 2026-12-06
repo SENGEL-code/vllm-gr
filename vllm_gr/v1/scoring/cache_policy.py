@@ -104,10 +104,8 @@ def _split_at_boundary(original):
                 + num_new_local_computed_tokens
                 + num_external_computed_tokens
             )
-            if start < boundary and (
-                getattr(self, "has_mamba_layers", False)
-                or getattr(self, "_scoring_force_prefix_split", True)
-            ):
+            unsplit = getattr(self, "_scoring_unsplit_misses", None)
+            if start < boundary and (not unsplit or request.request_id not in unsplit):
                 # The native align-mode state kernel materializes a checkpoint
                 # at the end of the chunk before the suffix mutates its state.
                 num_new_tokens = min(num_new_tokens, boundary - start)

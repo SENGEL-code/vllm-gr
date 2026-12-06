@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Qwen3.5 Native Scoring through the CUDA worker and Hybrid KV manager."""
+"""Native Scoring through the CUDA V2 worker on Hybrid and GQA models."""
 
 import multiprocessing
 import os
@@ -90,7 +90,7 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(
             def record_dispatch(output, *args, **kwargs):
                 dispatch = getattr(output, SCORING_DISPATCH_ATTR, None)
                 if dispatch is not None:
-                    dispatches.append((dispatch, output.num_scheduled_tokens))
+                    dispatches.append(output)
                 return execute(output, *args, **kwargs)
 
             monkeypatch.setattr(runner, "execute_model", record_dispatch)
@@ -111,38 +111,28 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(
         assert hit.cached_prefix_len == boundary
 
         if not async_scheduling:
-            dispatch, suffix = dispatches[1]
-            assert dispatch.lane == "miss" and dispatch.prefix is not None
-            assert list(dispatch.prefix.num_scheduled_tokens.values()) == [boundary]
-            attention_ids, state_ids = dispatch.prefix.scheduled_new_reqs[0].block_ids
+            prefix_step, suffix_step, mixed_step = dispatches[1:]
+            assert list(prefix_step.num_scheduled_tokens.values()) == [boundary]
+            attention_ids, state_ids = prefix_step.scheduled_new_reqs[0].block_ids
             assert len(attention_ids) == boundary // block_size
             assert sum(slot != 0 for slot in state_ids) == 1
-            assert list(suffix.values()) == [len(prompt_a) - boundary] * 2
-            assert [dispatch.lane for dispatch, _ in dispatches[2:]] == ["hit", "miss"]
+            assert list(suffix_step.num_scheduled_tokens.values()) == [len(prompt_a) - boundary] * 2
+            assert sorted(mixed_step.num_scheduled_tokens.values()) == [
+                len(prompt_b) - boundary,
+                len(prompt_a),
+            ]
             dispatches.clear()
 
-            # Three hit rows fit in each token-budgeted batch. Keep a Miss at
-            # the head of the caller batch to exercise lane priority.
             results = llm.score_batch(
                 [ScoringRequest(prompt_a)] + [ScoringRequest(prompt_b, len(prefix))] * 10,
                 labels,
             )
-            assert [dispatch.lane for dispatch, _ in dispatches] == [
-                "hit",
-                "hit",
-                "hit",
-                "miss",
-                "hit",
-            ]
-            assert [result.cached_prefix_len for result in results] == [0] + [boundary] * 10
-
-            for _ in range(3):
-                llm.score_batch([ScoringRequest(prompt_b, len(prefix))], labels)
-            dispatches.clear()
-            llm.score_batch(
-                [ScoringRequest(prompt_a), ScoringRequest(prompt_b, len(prefix))], labels
+            first_step = dispatches[0]
+            assert sum(first_step.num_scheduled_tokens.values()) <= 2048
+            assert (
+                list(first_step.num_scheduled_tokens.values()).count(len(prompt_b) - boundary) == 3
             )
-            assert [dispatch.lane for dispatch, _ in dispatches] == ["miss", "hit"]
+            assert [result.cached_prefix_len for result in results] == [0] + [boundary] * 10
 
             # A prefix can exceed one forward's token budget. Its private
             # state must survive until the checkpoint can be shared.
@@ -158,7 +148,7 @@ def test_native_scoring_resumes_at_declared_hybrid_boundary(
 
             assert split.cached_prefix_len == 0
             assert replayed.cached_prefix_len == boundary
-            assert all(sum(tokens.values()) < boundary for _, tokens in dispatches)
+            assert all(step.total_num_scheduled_tokens < boundary for step in dispatches)
             split_ref, replay_ref = llm.score_batch(
                 [ScoringRequest(long_a), ScoringRequest(long_b)], labels
             )
@@ -406,8 +396,6 @@ def test_full_kvbd_graph_refreshes_prefix_page_indices(monkeypatch):
 
 
 def _run_full_kvbd_page_rebind(model):
-    from vllm_gr.v1.worker import scoring_v2
-
     rng = random.Random(40)
     boundary = 128
     batches = []
@@ -463,7 +451,7 @@ def _run_full_kvbd_page_rebind(model):
             boundary,
         )
         with pytest.MonkeyPatch.context() as scoped:
-            scoped.setattr(scoring_v2, "can_capture_scoring_backbone", lambda _: False)
+            scoped.setattr(llm.llm_engine.vllm_config.model_config, "enforce_eager", True)
             references = [
                 score([ScoringRequest(item.input_ids) for item in batch]) for batch in batches
             ]
@@ -484,7 +472,7 @@ def _run_full_kvbd_page_rebind(model):
         first = score(batches[0])
         assert graphs.replays - first_replays == 2
 
-        key = next(key for key in graphs.graphs if key[0] == 128 and key[-1] is not None)
+        key = 128
         live, graph = graphs.graphs[key]
         destinations = live[-1][1]
         first_page_indices = destinations.tolist()
@@ -525,13 +513,12 @@ def _run_full_kvbd_page_rebind(model):
                 rtol=0,
             )
 
-        # A batch of one-token hits uses the recurrent kernel's exact shape,
-        # even when the first configured prefill bucket is much larger.
+        # One-token hits reuse the same configured bucket as longer prefills.
         before = graphs.replays
         warm = score(single_token_hits)
         assert graphs.replays - before == 1
         assert [item.cached_prefix_len for item in warm] == [boundary, boundary]
-        short_key = next(key for key in graphs.graphs if key[:2] == (2, 2))
+        short_key = graphs.buckets[0]
         short_graph = graphs.graphs[short_key][1]
         reversed_warm = score(single_token_hits[::-1])
         assert graphs.replays - before == 2
@@ -551,6 +538,8 @@ def _run_full_kvbd_page_rebind(model):
         second_mixed = score(mixed_token_hits[1])
         assert graphs.replays - before == 2
         assert set(graphs.graphs) == mixed_graph_keys
+        assert set(graphs.graphs) <= set(graphs.buckets)
+        assert graphs.layout_fallbacks == 0
         for result, reference in zip(
             (first_mixed, second_mixed), mixed_token_references, strict=True
         ):
@@ -561,3 +550,169 @@ def _run_full_kvbd_page_rebind(model):
                 atol=0.1875,
                 rtol=0,
             )
+
+
+@pytest.mark.l3
+@pytest.mark.gpu_test
+@pytest.mark.model_test
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_gqa_scoring_full_graph_reuses_bucket_for_cold_hot_and_mixed_rows(
+    monkeypatch, async_scheduling
+):
+    model = os.environ.get("VLLM_GR_SCORING_GQA_TEST_MODEL")
+    if not model or not torch.cuda.is_available():
+        pytest.skip("Set VLLM_GR_SCORING_GQA_TEST_MODEL to a local pure GQA model on CUDA")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    process = multiprocessing.get_context("spawn").Process(
+        target=_run_gqa_scoring_graph, args=(model, async_scheduling)
+    )
+    process.start()
+    try:
+        process.join(timeout=120)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join()
+
+
+def _run_gqa_scoring_graph(model, async_scheduling):
+    rng = random.Random(235)
+    prefix = [rng.randrange(100, 10_000) for _ in range(64)]
+    hot = prefix + [302]
+    cold = [rng.randrange(100, 10_000) for _ in range(75)]
+    shared = [rng.randrange(100, 10_000) for _ in range(80)]
+    siblings = [shared + [302], shared + [303]]
+    labels = [32, 33, 34]
+    with GRLLM(
+        model=model,
+        gr={
+            "beam_width": None,
+            "candidate_width": None,
+            "scoring_token_buckets": [128],
+            "scoring_graph_warmup_shapes": [[128]],
+        },
+        attention_backend="FLASH_ATTN",
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=4,
+        block_size=16,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        gpu_memory_utilization=0.3,
+        skip_tokenizer_init=True,
+        async_scheduling=async_scheduling,
+    ) as llm:
+        config = llm.llm_engine.vllm_config
+        assert not config.model_config.is_hybrid
+        runner = (
+            llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker.model_runner
+        )
+        graphs = runner._gr_scoring_backbone[1]
+        assert set(graphs.graphs) == {128}
+        graph = graphs.graphs[128][1]
+
+        with pytest.MonkeyPatch.context() as scoped:
+            scoped.setattr(llm.llm_engine.vllm_config.model_config, "enforce_eager", True)
+            reference = llm.score_batch([ScoringRequest(hot), ScoringRequest(cold)], labels)
+            sibling_reference = llm.score_batch([ScoringRequest(ids) for ids in siblings], labels)
+        before = graphs.replays
+        isolated = llm.score_batch([ScoringRequest(hot, len(prefix))], labels)[0]
+        assert graphs.replays == before + 1
+        assert isolated.cached_prefix_len == 0
+        before = graphs.replays
+        mixed = llm.score_batch([ScoringRequest(hot, len(prefix)), ScoringRequest(cold)], labels)
+        single = llm.score_batch([ScoringRequest(hot, len(prefix))], labels)
+        assert graphs.replays == before + 2
+        assert set(graphs.graphs) == {128}
+        assert graphs.graphs[128][1] is graph
+        assert graphs.layout_fallbacks == 0
+        assert [item.cached_prefix_len for item in mixed + single] == [64, 0, 64]
+        for actual, expected in zip(mixed + single, reference + reference[:1], strict=True):
+            torch.testing.assert_close(
+                torch.tensor(actual.values), torch.tensor(expected.values), atol=0.18, rtol=0
+            )
+        before = graphs.replays
+        shared_batch = llm.score_batch([ScoringRequest(ids, 64) for ids in siblings], labels)
+        assert graphs.replays == before + 1
+        assert [item.cached_prefix_len for item in shared_batch] == [0, 64]
+        for actual, expected in zip(shared_batch, sibling_reference, strict=True):
+            torch.testing.assert_close(
+                torch.tensor(actual.values), torch.tensor(expected.values), atol=0.18, rtol=0
+            )
+        later = llm.score_batch([ScoringRequest(siblings[0], 80)], labels)[0]
+        assert later.cached_prefix_len == 64
+
+        long = [rng.randrange(100, 10_000) for _ in range(193)]
+        before, eager = graphs.replays, graphs.eager
+        llm.score_batch([ScoringRequest(long)], labels)
+        assert graphs.replays == before + 2
+        assert graphs.eager == eager
+
+
+@pytest.mark.l3
+@pytest.mark.gpu_test
+@pytest.mark.model_test
+def test_gqa_piecewise_cascade_with_thirty_percent_shared_docs(monkeypatch):
+    from vllm_gr.v1.scoring import scheduler as scoring_scheduler
+    from vllm_gr.v1.worker import scoring_attn_v2
+
+    model = os.environ.get("VLLM_GR_SCORING_GQA_TEST_MODEL")
+    if not model or not torch.cuda.is_available():
+        pytest.skip("Set VLLM_GR_SCORING_GQA_TEST_MODEL to a local pure GQA model on CUDA")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    rng = random.Random(1123)
+    docs = [[rng.randrange(200, 10_000) for _ in range(608)] for _ in range(17)]
+    labels = [32, 71, 128]
+    requests = [
+        ScoringRequest(doc + [301 + i] * (18 + i % 4), len(doc))
+        for i, doc in enumerate(docs + docs[:7])
+    ]
+    with GRLLM(
+        model=model,
+        gr={
+            "beam_width": None,
+            "candidate_width": None,
+            "scoring_token_buckets": [128, 512, 1024, 2048],
+            "scoring_graph_mode": "piecewise",
+        },
+        attention_backend="FLASH_ATTN",
+        max_model_len=1024,
+        max_num_batched_tokens=2048,
+        max_num_seqs=32,
+        block_size=16,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=True,
+        gpu_memory_utilization=0.35,
+        skip_tokenizer_init=True,
+        async_scheduling=True,
+    ) as llm:
+        llm.score_batch(requests[:17], labels)
+        core = llm.llm_engine.engine_core.engine_core
+        runner = core.model_executor.driver_worker.worker.model_runner
+        prepare = runner.prepare_inputs
+        observed = []
+
+        def on_prepare(output, req_state, descriptor):
+            batch = prepare(output, req_state, descriptor)
+            plan = scoring_attn_v2._STATE.ephemeral_plan
+            if plan is not None:
+                observed.append((plan.mode, descriptor.cg_mode, batch.num_reqs))
+            return batch
+
+        monkeypatch.setattr(runner, "prepare_inputs", on_prepare)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(scoring_scheduler, "_CASCADE_MIN_SAVED_TOKENS", float("inf"))
+            reference = llm.score_batch(requests, labels)
+        assert not observed
+        actual = llm.score_batch(requests, labels)
+        assert observed == [("cascade", CUDAGraphMode.PIECEWISE, 24)]
+        assert all(row.cached_prefix_len == 608 for row in actual)
+        torch.testing.assert_close(
+            torch.tensor([row.values for row in actual]),
+            torch.tensor([row.values for row in reference]),
+            atol=0.1875,
+            rtol=0,
+        )

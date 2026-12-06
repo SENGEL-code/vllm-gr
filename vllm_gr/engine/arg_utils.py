@@ -90,7 +90,7 @@ def create_engine_config(self, usage_context=None, headless=False):
                 "the effective candidate width. Alternatively, use GRLLM or vllm serve --gr."
             )
         effective_gr_config = load_gr_config()
-    from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
+    from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs, scoring_graph_token_cap
 
     configure_scoring_graphs(native_args, effective_gr_config)
     config = origin_create_engine_config(native_args, usage_context, headless)
@@ -128,6 +128,8 @@ def create_engine_config(self, usage_context=None, headless=False):
     service.validate_engine(config, effective_gr_config)
 
     write_canonical_gr_config(config, effective_gr_config)
+    if effective_gr_config.deployment.scoring_token_buckets is not None:
+        scoring_graph_token_cap(config)
 
     if effective_gr_config.attention_backend is GRAttentionBackend.CUSTOM:
         attention_config = getattr(config, "attention_config", None)

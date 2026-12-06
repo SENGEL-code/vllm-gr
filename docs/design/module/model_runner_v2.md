@@ -74,6 +74,45 @@ with no data-parallel ubatching, LoRA, speculative decoding, auxiliary hidden
 states, multimodal input or `enforce_eager`. Chunked Prefill is rejected, and
 GR enforces `ignore_eos=true` on admitted requests.
 
+## CUDA Native Scoring
+
+Each scoring dispatch runs one native backbone forward. A Hybrid prefix
+that needs a checkpoint stops at the block-aligned cache boundary and
+continues in a later dispatch. Dense paged FlashAttention can schedule a
+producer and its waiting followers in the same forward. Dense admission
+uses arrival order. A cold Doc at the head of the queue that has waited
+less than 250 ms and cannot fit in the remaining token budget can share the
+step with short hits. The scheduler pins the reusable blocks of budgeted
+hits and looks up misses during native admission, so followers can read
+the blocks just reserved by the producer. Each attention layer writes
+those blocks before reading them. Only the declared prefix is reusable.
+Hybrid scoring snapshots hits before native admission and packs
+continuations, older misses that have waited at least 250 ms, hits and other
+misses in that order. Native allocation checks the actual chunk against
+the Attention and GDN pools. A terminal row awaiting its receipt still
+occupies its runner slot. Abort returns its blocks only after all of its
+submitted steps retire.
+
+Dense Ephemeral Suffix and Cascade use one plan for the whole step.
+Multi-group Cascade needs all scheduled rows to be at their cached
+boundary and to avoid at least 4096 duplicate prefix tokens. A native
+Piecewise graph can use this plan when both the FlashAttention call and
+the paged KV update run outside graph replay. Steps producing new prefix
+blocks keep their paged KV writes.
+
+Full scoring graphs support paged FlashAttention for GQA and Hybrid models.
+Hybrid graph capture uses the native Triton GDN prefill backend, including
+for one-token queries. Selecting full scoring graphs defaults the native
+GDN backend to Triton if the backend is automatic. The runner keeps at
+most one graph per configured token bucket that fits its capacity.
+Padded Full Scoring uses the largest available bucket as a scheduling cap
+and reports incompatible layouts as errors. Configure startup warmup shapes
+to capture the buckets before serving requests. Full Scoring disables
+compilation by default. An explicit native compilation mode can be paired
+with Full Scoring, which still manages its own graph captures. KVBD reads
+restore the request-local state before the backbone, and its captured
+writes mask sentinel entries.
+
 ## Validation
 
 | Test | Coverage |

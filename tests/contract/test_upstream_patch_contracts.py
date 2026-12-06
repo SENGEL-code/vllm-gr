@@ -155,6 +155,20 @@ def test_scheduler_contracts() -> None:
     assert _parameter_names(Scheduler.schedule) == ["self", "throttle_prefills"]
     assert inspect.signature(Scheduler.schedule).parameters["throttle_prefills"].default is False
     assert not hasattr(SchedulerOutput, "__slots__")
+    assert _parameter_names(Scheduler._request_blocks_can_be_freed) == ["self", "request"]
+    assert _parameter_names(Scheduler._free_request_blocks) == ["self", "request"]
+
+
+@pytest.mark.l1
+def test_scoring_gdn_metadata_builder_contract() -> None:
+    from vllm.v1.attention.backends import gdn_attn
+
+    signature = inspect.signature(gdn_attn.split_decodes_and_prefills)
+    assert "decode_threshold" in signature.parameters
+    assert (
+        "common_attn_metadata"
+        in inspect.signature(gdn_attn.GDNAttentionMetadataBuilder.build).parameters
+    )
 
 
 def test_engine_args_descriptor_contracts() -> None:

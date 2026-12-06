@@ -9,8 +9,36 @@ import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.triton_utils import tl, triton
 
 from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
+
+
+@triton.jit
+def _store_live_kvbd_rows(
+    dst,
+    values,
+    sources,
+    destinations,
+    width: tl.constexpr,
+    head_dim: tl.constexpr,
+    token_stride: tl.constexpr,
+    head_stride: tl.constexpr,
+    dim_stride: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dest = tl.load(destinations + row)
+    if dest > 0:
+        source = tl.load(sources + row)
+        cols = tl.program_id(1) * block + tl.arange(0, block)
+        offsets = (
+            source * token_stride
+            + (cols // head_dim) * head_stride
+            + (cols % head_dim) * dim_stride
+        )
+        data = tl.load(values + offsets, mask=cols < width, other=0)
+        tl.store(dst + dest * width + cols, data, mask=cols < width)
 
 
 def replay_gdn_state(k, v, beta, decay):
@@ -50,9 +78,9 @@ class KVBDStorage:
         self.hooks = []
         self.replay = replay_gdn_state
         self.write_plan = None
+        self.graph_write_plan = None
         self.written_layers = 0
-        self.live_leaders: dict[tuple[tuple[int, ...], int], int] = {}
-        self._pinned_scratch: dict[str, torch.Tensor] = {}
+        self.live_leaders: dict[tuple[tuple[int, ...], int], tuple[str, int]] = {}
         self.inputs = tuple(
             torch.empty((layout.num_layers, tokens, *shape), device=device, dtype=dtype)
             for shape, dtype in (
@@ -108,19 +136,10 @@ class KVBDStorage:
         pages = np.asarray(row.attention_pages, dtype=np.int64)
         return pages[positions // self.page_size] * self.page_size + positions % self.page_size
 
-    def _h2d_int64(self, name: str, arr: np.ndarray) -> torch.Tensor:
-        dev_type = getattr(self.device, "type", str(self.device).split(":")[0])
-        if dev_type != "cuda":
-            return torch.from_numpy(arr).to(self.device, non_blocking=True)
-        needed = int(arr.size)
-        buf = self._pinned_scratch.get(name)
-        if buf is None or buf.numel() < needed:
-            cap = max(needed, 1024)
-            buf = torch.empty(cap, dtype=torch.int64, pin_memory=True)
-            self._pinned_scratch[name] = buf
-        view = buf[:needed]
-        view.numpy()[:] = arr
-        return view.to(self.device, non_blocking=True)
+    def _h2d_int64(self, arr: np.ndarray) -> torch.Tensor:
+        from vllm.utils.torch_utils import async_tensor_h2d
+
+        return async_tensor_h2d(arr, dtype=torch.int64, device=self.device)
 
     def restore(self, runner, output):
         rows = getattr(output, SCORING_KVBD_ATTR, {})
@@ -132,8 +151,9 @@ class KVBDStorage:
                 continue
             key = (row.attention_pages[: row.start // self.page_size], row.start)
             working = runner.req_states.req_id_to_index[row.req_id] + 1
-            leader_working = self.live_leaders.get(key)
-            if leader_working is not None:
+            leader = self.live_leaders.get(key)
+            if leader is not None and runner.req_states.req_id_to_index.get(leader[0]) == leader[1]:
+                leader_working = leader[1] + 1
                 if working == leader_working:
                     continue
                 for i, layer in enumerate(self.layers):
@@ -146,7 +166,7 @@ class KVBDStorage:
             if key not in restored:
                 # Batch siblings share the replay result, then continue with
                 # separate mutable recurrent states during suffix prefill.
-                positions = self._h2d_int64("restore_pos", self._positions(row, 0, row.start))
+                positions = self._h2d_int64(self._positions(row, 0, row.start))
                 restored[key] = self.replay(
                     *(payload.index_select(1, positions) for payload in self.inputs)
                 )
@@ -177,14 +197,38 @@ class KVBDStorage:
             src_arr = np.concatenate(sources)
             dst_arr = np.concatenate(destinations)
             self.write_plan = (
-                self._h2d_int64("write_src", src_arr),
-                self._h2d_int64("write_dst", dst_arr),
+                self._h2d_int64(src_arr),
+                self._h2d_int64(dst_arr),
                 int(src_arr[0]),
             )
 
     def _write_cuda_layer(self, index, _module, _args, kwargs):
-        if self.write_plan is not None:
+        if self.graph_write_plan is not None:
+            self._write_graph_layer(index, (kwargs["k"], kwargs["v"], kwargs["beta"], kwargs["g"]))
+        elif self.write_plan is not None:
             self.write_layer(index, kwargs["k"], kwargs["v"], kwargs["beta"], kwargs["g"])
+
+    def _write_graph_layer(self, index, values):
+        sources, destinations = self.graph_write_plan
+        for payload, value in zip(self.inputs, values, strict=True):
+            layer = payload[index]
+            value = value[0]
+            width = layer[0].numel()
+            head_dim = value.shape[-1] if value.ndim == 3 else 1
+            block = 256
+            _store_live_kvbd_rows[(destinations.numel(), triton.cdiv(width, block))](
+                layer,
+                value,
+                sources,
+                destinations,
+                width,
+                head_dim,
+                value.stride(0),
+                value.stride(1),
+                value.stride(-1),
+                block,
+            )
+        self.written_layers += 1
 
     def write_layer(self, index, k, v, beta, decay, *, normalize_key=None):
         if self.write_plan is None:
@@ -207,7 +251,9 @@ class KVBDStorage:
         self.written_layers += 1
 
     def check_writes(self) -> None:
-        if self.write_plan is not None and self.written_layers != len(self.layers):
+        if (
+            self.write_plan is not None or self.graph_write_plan is not None
+        ) and self.written_layers != len(self.layers):
             raise RuntimeError(
                 f"Scoring forward wrote {self.written_layers}/{len(self.layers)} GDN KVBD layers"
             )
@@ -238,22 +284,17 @@ class KVBDStorage:
             working = runner.req_states.req_id_to_index.get(row.req_id)
             if working is not None:
                 key = (row.attention_pages[: end // self.page_size], end)
-                self.live_leaders[key] = working + 1
+                self.live_leaders[key] = (row.req_id, working)
 
     @torch.inference_mode()
-    def execute(
-        self, runner, forward, output, *args, retain_live_leaders: bool = False, **kwargs
-    ):
+    def execute(self, runner, forward, output, *args, **kwargs):
         try:
             result = forward(output, *args, **kwargs)
             self.publish(runner, output)
-            if retain_live_leaders:
-                self._record_live_leaders(runner, output)
+            self._record_live_leaders(runner, output)
             return result
         finally:
             self.write_plan = None
-            if not retain_live_leaders:
-                self.live_leaders.clear()
 
 
 def bind_kvbd_cache(runner):

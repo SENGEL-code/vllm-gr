@@ -107,7 +107,7 @@ Installer: `vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patche
 
 Risk: `critical`; process roles: `engine_core`
 
-### GR-PATCH-010 — Scheduler Beam Override
+### GR-PATCH-010 — Scheduler Beam and Scoring Overrides
 
 Scope: `core`; backend ID: `null`
 
@@ -116,6 +116,10 @@ Owner: `vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py`
 Installer: `vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch`
 
 Risk: `critical`; process roles: `engine_core`
+
+CUDA scoring schedules one forward per dispatch and keeps retired KV
+pages and GDN slots in their owning pools until the last scoring receipt.
+Split-pool prefix reset checks both pools before clearing either cache.
 
 ### GR-PATCH-022 — Prefix-cache hash memoization
 
@@ -136,6 +140,9 @@ Owner: `vllm_gr/v1/worker/cuda/runner_installer.py, vllm_gr/v1/worker/cuda/v1/gp
 Installer: `vllm_gr.v1.worker.model_runner_patch.apply_worker_patches`
 
 Risk: `critical`; process roles: `gpu_worker`
+
+CUDA V2 scoring builds single-token and longer GDN queries as prefills
+when preparing full scoring graph metadata.
 
 ### GR-PATCH-012 — NPU ModelRunner Override
 

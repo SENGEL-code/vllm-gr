@@ -86,6 +86,19 @@ def partition_gdn_slots(cache: "KVCacheManager", num_slots: int) -> BlockPool:
     coordinator.verify_and_split_kv_cache_groups()
     coordinator.scoring_gdn_pool = state
     coordinator.get_num_blocks_to_allocate = MethodType(_blocks_to_allocate, coordinator)
+
+    native_reset = coordinator.reset_prefix_cache
+
+    def reset_prefix_cache():
+        # Native reset checks each pool while clearing it. Check both before
+        # either reset mutates its hash index.
+        if any(
+            pool.get_num_free_blocks() != pool.num_gpu_blocks - 1 for pool in (attention, state)
+        ):
+            return False
+        return native_reset()
+
+    coordinator.reset_prefix_cache = reset_prefix_cache
     return state
 
 

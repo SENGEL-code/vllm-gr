@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import fields, is_dataclass
 from unittest.mock import patch
@@ -93,79 +93,81 @@ def _bound_attention_metadata(
     metadata,
     bucket: int,
     max_model_len: int,
-    *,
-    cuda: bool,
-    single_token_rows: bool,
-    query_cap: int | None = None,
-    pad_gdn_chunks: bool = False,
-    chunk_buffers: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] | None = None,
+    workspaces: dict[tuple[str, int, str], torch.Tensor],
 ):
-    effective_query_cap = bucket if query_cap is None else query_cap
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
     by_object = {}
-    gdn_layout = []
     for layer, original in metadata.items():
         identity = id(original)
-        if identity not in by_object:
-            bound = copy(original)
-            if hasattr(bound, "max_query_len"):
-                # Attention reads real row lengths from device buffers or
-                # Ascend's updatable graph tasks. Cap max_query_len to a 128-tile
-                # ceiling on Dense CUDA so FA2 does not launch empty M-tiles.
-                bound.max_query_len = 1 if single_token_rows else effective_query_cap
-                if hasattr(bound, "max_seq_len"):
-                    bound.max_seq_len = max_model_len
-                if cuda:
-                    bound.num_actual_tokens = bucket
-            if cuda and getattr(bound, "nums_dict", None) is not None:
-                bound.num_actual_tokens = bucket
-                bound.num_prefill_tokens = bucket - bound.num_decode_tokens
-                rows = bound.non_spec_query_start_loc.numel() - 1
-                bound.nums_dict = {}
-                for chunk, plan in original.nums_dict.items():
-                    # The causal-conv builder fills unused programs with PAD_SLOT_ID.
-                    programs = min(bucket, (bucket + chunk - 1) // chunk + rows - 1)
-                    if programs > plan["batch_ptr"].numel():
-                        raise _LayoutChanged
-                    bound.nums_dict[chunk] = {
-                        **plan,
-                        "tot": programs,
-                        "nums": None,
-                        "mlist": None,
-                        "mlist_len": 0,
-                        "offsetlist": None,
-                    }
-                indices = bound.chunk_indices
-                if isinstance(indices, torch.Tensor):
-                    if pad_gdn_chunks:
-                        from vllm.third_party.flash_linear_attention.ops.utils import (
-                            FLA_CHUNK_SIZE,
-                        )
+        if identity in by_object:
+            continue
+        bound = copy(original)
+        if isinstance(bound, GDNAttentionMetadata):
+            if bound.num_decodes or bound.num_spec_decodes or bound.nums_dict is None:
+                raise _LayoutChanged
+            rows = bound.non_spec_query_start_loc.numel() - 1
+            real_rows = bound.num_prefills
+            bound.prefill_state_indices[real_rows:].zero_()
+            bound.prefill_has_initial_state[real_rows:].zero_()
+            bound.num_prefills = rows
+            bound.num_actual_tokens = bound.num_prefill_tokens = bucket
+            bound.nums_dict = {}
+            from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-                        capacity = (bucket + FLA_CHUNK_SIZE - 1) // FLA_CHUNK_SIZE + rows - 1
-                        missing = capacity - indices.shape[0]
-                        if missing < 0:
-                            raise _LayoutChanged
-                        if missing:
-                            # Extra FLA programs target an empty tile beyond
-                            # the first sequence. Reuse a persistent buffer to
-                            # avoid per-step H2D staging and cat allocations.
-                            buf_key = (indices.device, indices.dtype, capacity)
-                            buf = chunk_buffers.get(buf_key) if chunk_buffers is not None else None
-                            if buf is None:
-                                buf = torch.empty(
-                                    (capacity, 2), dtype=indices.dtype, device=indices.device
-                                )
-                                if chunk_buffers is not None:
-                                    chunk_buffers[buf_key] = buf
-                            used = indices.shape[0]
-                            buf[:used].copy_(indices)
-                            buf[used:, 0].zero_()
-                            buf[used:, 1].fill_(capacity)
-                            bound.chunk_indices = buf
-                    gdn_layout.append((bound.num_decodes, bound.chunk_indices.shape[0]))
-            by_object[identity] = bound
-    normalized = {layer: by_object[id(original)] for layer, original in metadata.items()}
-    return normalized, tuple(gdn_layout)
+            for chunk, plan in original.nums_dict.items():
+                programs = min(bucket, (bucket + chunk - 1) // chunk + rows - 1)
+                used = plan["tot"]
+                if used > programs:
+                    raise _LayoutChanged
+                static_plan = {
+                    "tot": programs,
+                    "nums": None,
+                    "mlist": None,
+                    "mlist_len": 0,
+                    "offsetlist": None,
+                }
+                for name in ("batch_ptr", "token_chunk_offset_ptr"):
+                    key = (layer, bucket, f"{name}:{chunk}")
+                    source = plan[name]
+                    target = workspaces.get(key)
+                    if target is None:
+                        target = source.new_empty(programs)
+                        workspaces[key] = target
+                    target[:used].copy_(source[:used])
+                    target[used:].fill_(PAD_SLOT_ID)
+                    static_plan[name] = target
+                    setattr(bound, name, target)
+                bound.nums_dict[chunk] = static_plan
+            from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+
+            indices = bound.chunk_indices
+            capacity = (bucket + FLA_CHUNK_SIZE - 1) // FLA_CHUNK_SIZE + rows - 1
+            used = indices.shape[0]
+            if used > capacity:
+                raise _LayoutChanged
+            key = (layer, bucket, "chunk_indices")
+            buf = workspaces.get(key)
+            if buf is None:
+                buf = indices.new_empty((capacity, 2))
+                workspaces[key] = buf
+            buf[:used].copy_(indices)
+            # Unused programs target a tile beyond the end of sequence zero.
+            buf[used:, 0].zero_()
+            buf[used:, 1].fill_(capacity)
+            bound.chunk_indices = buf
+        elif hasattr(bound, "max_query_len") and not getattr(bound, "use_cascade", False):
+            bound.max_query_len = bucket
+            bound.max_seq_len = max_model_len
+            bound.num_actual_tokens = bucket
+            if hasattr(bound, "max_num_splits"):
+                # FlashAttention's automatic split selection is shape-dependent.
+                bound.max_num_splits = 1
+                bound.scheduler_metadata = None
+        else:
+            raise _LayoutChanged
+        by_object[identity] = bound
+    return {layer: by_object[id(original)] for layer, original in metadata.items()}
 
 
 class _CudaBackboneGraph:
@@ -184,27 +186,18 @@ class ScoringBackboneGraphs:
     def __init__(self, runner, buckets: tuple[int, ...], exact_tokens: bool) -> None:
         self.buckets = tuple(size for size in buckets if size <= runner.max_num_tokens)
         self.max_model_len = runner.vllm_config.model_config.max_model_len
-        self.device = runner.device.type
         self.kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
+        self.model = runner.model
+        self.cache_config = runner.kv_cache_config
         self.exact_tokens = exact_tokens
         self.graphs = {}
         self.replays = 0
         self.eager = 0
-        self._chunk_buffers: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+        self.layout_fallbacks = 0
+        self._warmed_graph_kernels = False
+        self._metadata_buffers: dict[tuple[str, int, str], torch.Tensor] = {}
         self._write_plan_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        self.is_hybrid = bool(getattr(runner.vllm_config.model_config, "is_hybrid", False))
-        self.row_capacity = None
-        if self.device == "cuda":
-            if not self.is_hybrid:
-                self.row_capacity = runner.max_num_reqs
-            else:
-                from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-                    _resolve_gdn_prefill_backend,
-                )
-
-                _, backend = _resolve_gdn_prefill_backend(runner.vllm_config)
-                if backend == "triton":
-                    self.row_capacity = runner.max_num_reqs
+        self.row_capacity = runner.max_num_reqs
 
         # V2 runs a single backbone at a time on its compute stream.
         # Keep graph outputs alive and share the pool for temporaries.
@@ -229,59 +222,44 @@ class ScoringBackboneGraphs:
         native_prepare_attn = runner.model_state.prepare_attn
         kvbd = self.kvbd
         bucket = None
-        query_cap = None
-        shape = None
         real_tokens = 0
-        single_token_rows = False
-        padded_rows = False
 
         def dispatch(num_reqs, num_tokens, uniform_token_count, **kwargs):
-            nonlocal bucket, query_cap, real_tokens, shape, single_token_rows, padded_rows
+            nonlocal bucket, real_tokens
             descriptor = native_dispatch(num_reqs, num_tokens, uniform_token_count, **kwargs)
             real_tokens = num_tokens
-            bucket = self._bucket(num_tokens)
-            query_cap = bucket
-            padded_rows = False
+            bucket = self._bucket(num_tokens) if num_tokens else None
             if bucket is None:
+                if num_tokens and not self.exact_tokens:
+                    raise RuntimeError(
+                        f"No Full Scoring graph bucket for {num_tokens} scheduled tokens"
+                    )
                 return descriptor
-            max_q = kwargs.get("max_query_len")
-            single_token_rows = max_q == 1
-            if single_token_rows:
-                # A cached one-token suffix uses the recurrent decode kernel.
-                # Keep one real token per row and capture its exact shape.
-                bucket = num_tokens
-                query_cap = 1
-            else:
-                if self.row_capacity is not None:
-                    if not self.is_hybrid and num_reqs > 0:
-                        num_reqs = min(self.row_capacity, 1 << (num_reqs - 1).bit_length())
-                    else:
-                        num_reqs = self.row_capacity
-                    padded_rows = True
-                if self.device == "cuda" and not self.is_hybrid and max_q:
-                    # FA2 uses kBlockM=64 for head_dim=128; 64-token alignment
-                    # avoids launching empty M-tiles while bounding graph count.
-                    query_cap = min(bucket, ((int(max_q) + 63) // 64) * 64)
-            shape = (bucket, num_reqs)
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
                 num_tokens=bucket,
-                num_reqs=num_reqs,
+                num_reqs=min(bucket, self.row_capacity),
                 num_active_loras=descriptor.num_active_loras,
             )
 
         def prepare_attn(input_batch, mode, *args, **kwargs):
-            # Use V2's zero-length rows and padded block table for metadata.
-            # The runner still delegates actual graph ownership to Scoring.
-            if padded_rows:
-                mode = CUDAGraphMode.FULL
-            return native_prepare_attn(input_batch, mode, *args, **kwargs)
+            if bucket is None:
+                return native_prepare_attn(input_batch, mode, *args, **kwargs)
+
+            from vllm.v1.attention.backends import gdn_attn
+
+            def scoring_prefills(*_args, **_kwargs):
+                # One-token queries can use GDN's native prefill kernel. Keep
+                # prefill offsets in packed row order, including those queries.
+                return 0, input_batch.num_reqs, 0, real_tokens
+
+            with patch.object(gdn_attn, "split_decodes_and_prefills", scoring_prefills):
+                return native_prepare_attn(input_batch, CUDAGraphMode.FULL, *args, **kwargs)
 
         def forward(**inputs):
-            if not self.replays and not self.eager:
-                # The first real pass can initialize backend kernels and workspaces.
-                self.eager += 1
-                return native_forward(**inputs)
+            if bucket is not None and real_tokens < bucket:
+                for name in ("input_ids", "positions"):
+                    inputs[name][..., real_tokens:].zero_()
             if bucket is None:
                 self.eager += 1
                 return native_forward(**inputs)
@@ -289,94 +267,84 @@ class ScoringBackboneGraphs:
             context = get_forward_context()
             original_metadata = context.attn_metadata
             try:
-                metadata, gdn_layout = _bound_attention_metadata(
-                    original_metadata,
-                    bucket,
-                    self.max_model_len,
-                    cuda=self.device == "cuda",
-                    single_token_rows=single_token_rows,
-                    query_cap=query_cap,
-                    pad_gdn_chunks=padded_rows,
-                    chunk_buffers=self._chunk_buffers,
+                metadata = _bound_attention_metadata(
+                    original_metadata, bucket, self.max_model_len, self._metadata_buffers
                 )
-            except _LayoutChanged:
+                live = (inputs, metadata, context.slot_mapping)
+                write_plan = None
+                if kvbd is not None:
+                    write_plan = self._write_plan_buffers.get(bucket)
+                    if write_plan is None:
+                        device = inputs["input_ids"].device
+                        write_plan = tuple(
+                            torch.zeros(bucket, dtype=torch.int64, device=device) for _ in range(2)
+                        )
+                        self._write_plan_buffers[bucket] = write_plan
+                    src_buf, dst_buf = write_plan
+                    written = 0
+                    if kvbd.write_plan is not None:
+                        src_idx, dst_idx, _ = kvbd.write_plan
+                        written = src_idx.numel()
+                        src_buf[:written].copy_(src_idx)
+                        dst_buf[:written].copy_(dst_idx)
+                    src_buf[written:].zero_()
+                    dst_buf[written:].zero_()
+                    live = (*live, write_plan)
+                entry = self.graphs.get(bucket)
+                if entry is not None:
+                    captured, graph = entry
+                    copies = []
+                    _replay_copies(captured, live, copies, set(), graph.host_updates)
+                    for target, source in copies:
+                        target.copy_(source, non_blocking=True)
+            except _LayoutChanged as exc:
+                self.layout_fallbacks += 1
+                if not self.exact_tokens:
+                    raise RuntimeError(
+                        f"Full Scoring metadata changed for token bucket {bucket}"
+                    ) from exc
                 self.eager += 1
                 return native_forward(**inputs)
-            if real_tokens != bucket:
-                for name in ("input_ids", "positions"):
-                    inputs[name][..., real_tokens:].zero_()
 
-            live = (inputs, metadata, context.slot_mapping)
-            key = (*shape, *gdn_layout)
-            if single_token_rows:
-                key = (*key, "single_token_rows")
-            elif query_cap is not None and query_cap != bucket:
-                key = (*key, ("q", query_cap))
-            write_plan = kvbd.write_plan if kvbd is not None else None
-            if kvbd is not None:
-                if write_plan is not None and not self.exact_tokens:
-                    src_idx, dst_idx, first = write_plan
-                    written = src_idx.numel()
-                    if written < bucket:
-                        # Pad prefix writes to the bucket using reserved null
-                        # page 0 so varying prefix lengths share one graph.
-                        pair = self._write_plan_buffers.get(bucket)
-                        if pair is None or pair[0].device != src_idx.device:
-                            pair = (
-                                torch.empty(bucket, dtype=src_idx.dtype, device=src_idx.device),
-                                torch.empty(bucket, dtype=dst_idx.dtype, device=dst_idx.device),
-                            )
-                            self._write_plan_buffers[bucket] = pair
-                        src_buf, dst_buf = pair
-                        src_buf[:written].copy_(src_idx)
-                        src_buf[written:].fill_(src_idx[0])
-                        dst_buf[:written].copy_(dst_idx)
-                        dst_buf[written:].zero_()
-                        write_plan = (src_buf, dst_buf, first)
-                        kvbd.write_plan = write_plan
-                # Prefix graphs capture writes using their own index tensors.
-                # Each replay refreshes the indices for its actual KV pages.
-                live = (*live, write_plan)
-                layout = None if write_plan is None else (write_plan[0].numel(), write_plan[2])
-                key = (*key, layout)
-            entry = self.graphs.get(key)
-            if entry is None:
+            if not self._warmed_graph_kernels:
+                # Run the same kernel topology once before capturing it.
+                self._warmed_graph_kernels = True
+                self.eager += 1
                 context.attn_metadata = metadata
+                if kvbd is not None:
+                    kvbd.graph_write_plan = write_plan
                 try:
-                    graph = self.capture(native_forward, inputs, **self.capture_options)
+                    return native_forward(**inputs)
                 finally:
                     context.attn_metadata = original_metadata
-                if write_plan is not None:
-                    kvbd.check_writes()
-                self.graphs[key] = (live, graph)
-                logger.info("Captured scoring backbone graph %s", key)
-            else:
-                captured, graph = entry
-                copies = []
+                    if kvbd is not None:
+                        kvbd.graph_write_plan = None
+
+            if entry is None:
+                context.attn_metadata = metadata
+                if kvbd is not None:
+                    kvbd.graph_write_plan = write_plan
                 try:
-                    _replay_copies(captured, live, copies, set(), graph.host_updates)
-                except _LayoutChanged:
-                    self.eager += 1
-                    return native_forward(**inputs)
-                for target, source in copies:
-                    target.copy_(source, non_blocking=True)
+                    graph = self.capture(native_forward, inputs, **self.capture_options)
+                    if kvbd is not None:
+                        kvbd.check_writes()
+                finally:
+                    context.attn_metadata = original_metadata
+                    if kvbd is not None:
+                        kvbd.graph_write_plan = None
+                self.graphs[bucket] = (live, graph)
+                logger.info("Captured scoring backbone graph for token bucket %d", bucket)
             graph.replay(metadata)
-            if write_plan is not None:
-                # Capture checked every layer's write hook. Device replay
-                # executes those writes without reentering the Python hooks.
+            if kvbd is not None:
+                # The graph replays the masked write without running Python hooks.
                 kvbd.written_layers = len(kvbd.layers)
             self.replays += 1
             return graph.output
 
-        row_metadata = (
-            patch.object(runner.model_state, "prepare_attn", prepare_attn)
-            if self.row_capacity is not None
-            else nullcontext()
-        )
         with (
             patch.object(manager, "dispatch", dispatch),
             patch.object(model, "forward", forward),
-            row_metadata,
+            patch.object(runner.model_state, "prepare_attn", prepare_attn),
         ):
             yield
 
@@ -384,19 +352,28 @@ class ScoringBackboneGraphs:
 def can_capture_scoring_backbone(runner) -> bool:
     config = runner.vllm_config
     parallel = config.parallel_config
-    is_hybrid = (
-        bool(getattr(config.model_config, "is_hybrid", False))
-        or config.model_config.hf_text_config.model_type == "qwen3_5"
-    )
-    # Full backbone capture targets Hybrid/GDN models with recurrent launch storms;
-    # Dense models avoid token-bucket padding and stream-captured cuBLAS slowdowns.
-    return (
-        is_hybrid
+    if not (
+        runner.device.type == "cuda"
         and not getattr(runner, "is_encoder_decoder", False)
         and not config.model_config.enforce_eager
         and config.lora_config is None
         and config.kv_transfer_config is None
         and config.speculative_config is None
         and parallel.world_size == parallel.data_parallel_size == 1
-        and runner.device.type == "cuda"
+        and parallel.decode_context_parallel_size == parallel.prefill_context_parallel_size == 1
+    ):
+        return False
+
+    # Supported paged Attention and GDN builders keep their kernel plans
+    # replayable with bucket-sized queries and padding rows.
+    backends = {group.backend.get_name() for groups in runner.attn_groups for group in groups}
+    if not backends or not backends <= {"FLASH_ATTN", "GDN_ATTN"}:
+        return False
+    if "GDN_ATTN" not in backends:
+        return True
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _resolve_gdn_prefill_backend,
     )
+
+    _, backend = _resolve_gdn_prefill_backend(config)
+    return backend == "triton"

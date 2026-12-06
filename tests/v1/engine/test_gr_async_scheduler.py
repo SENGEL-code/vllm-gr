@@ -133,6 +133,12 @@ def test_scheduler_patch_processes_subclass_super_chain_once(
         def _mamba_block_aligned_split(self, _request, count, *_args):
             return count
 
+        def _request_blocks_can_be_freed(self, _request):
+            return True
+
+        def _free_request_blocks(self, _request):
+            return None
+
         def schedule(self, throttle_prefills=False):
             native_calls.append(("base", throttle_prefills))
             if raise_error:

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CompilationConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 
@@ -24,7 +24,7 @@ from vllm_gr.v1.scoring.cache_policy import (
 from vllm_gr.v1.scoring.gdn_slots import partition_gdn_slots
 from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
 from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
-from vllm_gr.v1.scoring.scheduler import _make_wave, _Row, select_lane
+from vllm_gr.v1.scoring.scheduler import _pack_waiting, _plan_fifo, _Row
 from vllm_gr.v1.worker import scoring_v2
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
@@ -185,17 +185,6 @@ def test_align_chunk_materializes_state_at_the_cache_boundary():
     assert retain(coordinator, request(0)) == (111,)
 
 
-def test_scoring_dispatch_ratio_is_work_conserving():
-    assert [select_lane(True, True, streak) for streak in range(4)] == [
-        "hit",
-        "hit",
-        "hit",
-        "miss",
-    ]
-    assert select_lane(True, False, 3) == "hit"
-    assert select_lane(False, True, 0) == "miss"
-
-
 def test_scoring_graph_buckets_configure_native_piecewise_capture():
     compilation = CompilationConfig()
     native_args = SimpleNamespace(compilation_config=compilation, enforce_eager=False)
@@ -220,25 +209,128 @@ def test_scoring_graph_buckets_disable_native_capture_for_full_backbone():
     gr = GRConfig(deployment=DeploymentOptions(scoring_token_buckets=(64, 256, 1024)))
     configure_scoring_graphs(native_args, gr)
     assert native_args.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+    assert native_args.compilation_config.mode == CompilationMode.NONE
     assert native_args.compilation_config.cudagraph_capture_sizes is None
+    assert native_args.additional_config["gdn_prefill_backend"] == "triton"
+
+    explicit = {"gdn_prefill_backend": "flashinfer"}
+    native_args.additional_config = explicit
+    native_args.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    configure_scoring_graphs(native_args, gr)
+    assert native_args.additional_config == explicit
+    assert native_args.compilation_config.mode == CompilationMode.VLLM_COMPILE
 
 
-def test_scoring_wave_keeps_each_pass_within_graph_budget_when_possible():
-    cache = SimpleNamespace(coordinator=SimpleNamespace(), enable_caching=False)
-    scheduler = SimpleNamespace(
-        kv_cache_manager=cache, max_num_scheduled_tokens=2048, max_num_running_reqs=8
+def _planner(block_size=16):
+    return SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(
+            coordinator=SimpleNamespace(scheduler_block_size=block_size),
+            block_pool=SimpleNamespace(hash_block_size=block_size),
+            enable_caching=True,
+        ),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=True, enable_chunked_prefill=True, long_prefill_token_threshold=0
+        ),
+        max_num_running_reqs=8,
+        max_num_scheduled_tokens=128,
+        _mamba_block_aligned_split=lambda req, count, hit: min(
+            count, max(req.boundary - (req.num_computed_tokens + hit), 0) or count
+        ),
     )
-    rows = [_Row(SimpleNamespace(num_prompt_tokens=600), 0, 0) for _ in range(3)]
-    _, _, suffixes = _make_wave(scheduler, rows, graph_cap=1024)
-    assert suffixes == rows[:1]
 
-    oversized = _Row(SimpleNamespace(num_prompt_tokens=1200), 0, 0)
-    _, _, suffixes = _make_wave(scheduler, [oversized, *rows], graph_cap=1024)
-    assert suffixes == [oversized, rows[0]]
 
-    miss = [_Row(SimpleNamespace(num_prompt_tokens=760), 600, 0) for _ in range(3)]
-    leaders, _, _ = _make_wave(scheduler, miss, graph_cap=1024)
-    assert leaders == miss[:1]
+def _scoring_row(request_id, prompt, boundary, computed=0, *, running=False, prefix=None):
+    req = request(boundary)
+    req.request_id = request_id
+    req.num_prompt_tokens = prompt
+    req.num_computed_tokens = computed if running else 0
+    req.arrival_time = float("inf")
+    req.boundary = boundary
+    req.block_hashes = [prefix or request_id] * (prompt // 16)
+    return _Row(req, boundary, computed, None if running else SimpleNamespace(blocks=()))
+
+
+def test_scoring_packs_hits_miss_chunks_and_continuations_in_one_budget():
+    scheduler = _planner()
+    continuing = _scoring_row("continuing", 256, 192, 128, running=True)
+    hit = _scoring_row("hit", 80, 64, 64)
+    miss = _scoring_row("miss", 192, 112)
+    sibling = _scoring_row("sibling", 224, 112, prefix="miss")
+    waiting = {"hit": [hit], "miss": [miss, sibling]}
+
+    assert _pack_waiting(scheduler, [continuing], waiting, 128, 8, []) == [(hit, 16), (miss, 48)]
+    assert _pack_waiting(scheduler, [continuing], waiting, 128, 1, []) == [(hit, 16)]
+
+    # Aged Miss gets the first remaining budget, while the sibling never
+    # reads the prefix being produced by that same forward.
+    assert _pack_waiting(scheduler, [continuing], waiting, 128, 8, [miss]) == [
+        (miss, 16),
+        (hit, 16),
+    ]
+
+
+def test_dense_fifo_limits_overtaking_to_a_young_oversized_doc():
+    scheduler = _planner()
+    cold = _scoring_row("cold", 240, 192)
+    second = _scoring_row("second", 96, 64)
+    hit = _scoring_row("hit", 96, 64, 64)
+    waiting = [cold, second, hit]
+    scheduler.need_mamba_block_aligned_split = False
+
+    ordered, _, limits = _plan_fifo(scheduler, [], waiting, 256, 0)
+    assert ordered == waiting
+    assert not limits
+    ordered, admitted, limits = _plan_fifo(scheduler, [], waiting, 128, 0)
+    assert ordered == [cold, hit, second]
+    assert admitted[:2] == [cold, hit]
+    assert limits == {"cold": 64}
+    cold.request.arrival_time = 0
+    ordered, admitted, limits = _plan_fifo(scheduler, [], waiting, 128, 0)
+    assert ordered == waiting
+    assert admitted == [cold]
+    assert not limits
+
+
+def test_scoring_packs_multiple_aged_misses_before_hits():
+    scheduler = _planner()
+    misses = [_scoring_row(rid, 96, 48) for rid in ("old-1", "old-2", "new")]
+    hit = _scoring_row("hit", 80, 64, 64)
+    planned = _pack_waiting(scheduler, [], {"hit": [hit], "miss": misses}, 160, 4, misses[:2])
+    assert [row for row, _ in planned][:3] == [*misses[:2], hit]
+
+
+def test_step_capacity_charges_shared_hits_once_in_the_owning_pool():
+    from collections import defaultdict
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.scoring.scheduler import _StepCapacity
+
+    pages = Mock()
+    pages.get_num_free_blocks.return_value = 3
+    slots = Mock()
+    slots.get_num_free_blocks.return_value = 2
+    shared = SimpleNamespace(block_id=1, ref_cnt=0, is_null=False)
+
+    def require(_, end, blocks, *args, **kwargs):
+        assert end == 80
+        return 1 + len(blocks)
+
+    attention = SimpleNamespace(
+        block_pool=pages, req_to_blocks=defaultdict(list), get_num_blocks_to_allocate=require
+    )
+    state = SimpleNamespace(
+        block_pool=slots, req_to_blocks=defaultdict(list), get_num_blocks_to_allocate=require
+    )
+    cache = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=(attention, state)),
+        new_step_starts=Mock(),
+    )
+    budget = _StepCapacity(cache)
+    for req_id in ("first", "second", "third"):
+        row = _scoring_row(req_id, 80, 64, 64)
+        row.blocks.blocks = ((shared,), ())
+        assert budget.reserve(row, 16) == (req_id != "third")
+    assert budget.available == {pages: 0, slots: 0}
 
 
 def test_gdn_slot_capacity_and_reclamation_are_independent():
@@ -278,17 +370,17 @@ def test_gdn_slot_capacity_and_reclamation_are_independent():
     pages.free_blocks(held_page + held_state)
     assert pages.get_num_free_blocks() == 23
     assert state.get_num_free_blocks() == 8
+    # A held GDN slot must prevent clearing an otherwise idle Attention pool.
+    marker = pages.blocks[1]
+    marker.set_block_hash(b"prefix")
+    state_held = state.get_new_blocks(1)
+    assert not manager.reset_prefix_cache()
+    assert marker.block_hash == b"prefix"
+    state_held[0].set_block_hash(b"checkpoint")
+    state.free_blocks(state_held)
     assert manager.reset_prefix_cache()
-
-    scheduler = SimpleNamespace(
-        kv_cache_manager=manager, max_num_scheduled_tokens=512, max_num_running_reqs=4, running=[]
-    )
-    requests = [
-        SimpleNamespace(num_prompt_tokens=64, block_hashes=[bytes([index])]) for index in range(3)
-    ]
-    leaders, followers, suffixes = _make_wave(scheduler, [_Row(item, 16, 0) for item in requests])
-    assert [row.request for row in leaders] == requests[:2]
-    assert not followers and not suffixes
+    assert marker.block_hash is None
+    assert state_held[0].block_hash is None
 
 
 def test_raw_logits_slices_unquantized_lm_head_without_full_projection():
@@ -301,8 +393,8 @@ def test_raw_logits_slices_unquantized_lm_head_without_full_projection():
     processor = object.__new__(LogitsProcessor)
     object.__setattr__(processor, "org_vocab_size", 256)
     object.__setattr__(processor, "logits_as_input", False)
-    object.__setattr__(processor, "scale", 1.0)
-    object.__setattr__(processor, "soft_cap", None)
+    object.__setattr__(processor, "scale", 0.3)
+    object.__setattr__(processor, "soft_cap", 2.0)
     object.__setattr__(processor, "head_dtype", None)
     full_calls = []
 
@@ -324,7 +416,7 @@ def test_raw_logits_slices_unquantized_lm_head_without_full_projection():
     selected = scoring_v2._compute_selected_raw_logits(runner, hidden, token_ids, readouts)
     assert selected is not None
     assert not full_calls
-    expected_full = hidden @ weight.T + bias
+    expected_full = torch.tanh((hidden @ weight.T + bias) / 2.0) * 2.0 * 0.3
     torch.testing.assert_close(selected[:, 1:], expected_full[:, labels])
 
 
@@ -447,45 +539,13 @@ def test_kvbd_cold_wave_broadcasts_leader_state_without_replay():
     assert not replay_calls
     for idx, layer in enumerate(storage.layers):
         for slot in (2, 3):
-            torch.testing.assert_close(
-                layer.kv_cache[0][slot], torch.full((3, 8), float(idx + 10))
-            )
+            torch.testing.assert_close(layer.kv_cache[0][slot], torch.full((3, 8), float(idx + 10)))
             torch.testing.assert_close(
                 layer.kv_cache[1][slot], torch.full((2, 4, 4), float(idx + 20))
             )
 
 
-def test_interleaved_wave_packs_followers_past_overflowing_second_leader():
-    cache = SimpleNamespace(
-        coordinator=SimpleNamespace(),
-        enable_caching=True,
-        block_pool=SimpleNamespace(hash_block_size=16),
-    )
-    scheduler = SimpleNamespace(
-        kv_cache_manager=cache,
-        max_num_scheduled_tokens=2048,
-        max_num_running_reqs=8,
-        running=[],
-    )
-
-    def make_req(prefix_tag: int):
-        return SimpleNamespace(
-            num_prompt_tokens=704,
-            block_hashes=[bytes([prefix_tag])] * 44,
-        )
-
-    # Prefix A = 640 tokens, Prefix B = 640 tokens, graph_cap = 1024.
-    # A0 (640 prefix, 64 suffix) fits; B0 (640 prefix) overflows prefix_cap=1024,
-    # while A1 and A2 (0 additional prefix, 64 suffix each) still fit in Wave 1!
-    a0, b0, a1, a2 = make_req(1), make_req(2), make_req(1), make_req(1)
-    rows = [_Row(r, 640, 0) for r in (a0, b0, a1, a2)]
-    leaders, followers, suffixes = _make_wave(scheduler, rows, graph_cap=1024)
-    assert [r.request for r in leaders] == [a0]
-    assert [r.request for r in followers] == [a1, a2]
-    assert not suffixes
-
-
-def test_queue_rows_early_exits_once_hit_wave_is_full_within_burst_budget():
+def test_queue_rows_bounds_prefix_lookups():
     from vllm_gr.v1.scoring.scheduler import _queue_rows
 
     lookups = 0
@@ -510,37 +570,210 @@ def test_queue_rows_early_exits_once_hit_wave_is_full_within_burst_budget():
         r.is_hit = i < 8
         queue.append(r)
 
-    rows = _queue_rows(scheduler, queue, row_limit=4, hit_streak=0)
-    assert len(rows["hit"]) == 4
-    assert lookups == 4  # Stopped scanning as soon as the hit wave filled!
-
-    lookups = 0
-    rows_after_burst = _queue_rows(scheduler, queue, row_limit=4, hit_streak=3)
-    assert len(rows_after_burst["hit"]) == 4
-    assert len(rows_after_burst["miss"]) == 4
-    assert lookups == 12  # Scanned past hits to find misses when burst is exhausted!
+    rows = _queue_rows(scheduler, queue, scan_limit=10)
+    assert [row.request for row in rows] == queue[:10]
+    assert sum(row.is_hit for row in rows) == 8
+    assert lookups == 10
 
 
-def test_bound_attention_metadata_caps_max_query_len_for_dense_models():
+def test_bound_attention_metadata_uses_only_token_bucket_and_model_limits():
     from vllm_gr.v1.worker.scoring_backbone import _bound_attention_metadata
 
     meta = {"l0": SimpleNamespace(max_query_len=64, max_seq_len=704, num_actual_tokens=512)}
-    bound, _ = _bound_attention_metadata(
-        meta,
-        1024,
-        2048,
-        cuda=True,
-        single_token_rows=False,
-        query_cap=128,
-    )
-    assert bound["l0"].max_query_len == 128
+    bound = _bound_attention_metadata(meta, 1024, 2048, {})
+    assert bound["l0"].max_query_len == 1024
     assert bound["l0"].num_actual_tokens == 1024
     assert bound["l0"].max_seq_len == 2048
+    assert meta["l0"].max_query_len == 64
+
+
+def test_gdn_bucket_metadata_zeroes_padding_and_keeps_fixed_indices():
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+    from vllm_gr.v1.worker.scoring_backbone import _bound_attention_metadata
+
+    def metadata(offsets, indices):
+        return GDNAttentionMetadata(
+            num_prefills=2,
+            num_prefill_tokens=offsets[-1],
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=0,
+            num_spec_decode_tokens=0,
+            num_actual_tokens=offsets[-1],
+            non_spec_query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+            prefill_state_indices=torch.tensor([1, 2, 99], dtype=torch.int32),
+            prefill_has_initial_state=torch.tensor([True, False, True]),
+            nums_dict={
+                8: {
+                    "tot": 2,
+                    "batch_ptr": torch.tensor([0, 1]),
+                    "token_chunk_offset_ptr": torch.tensor([0, 0]),
+                }
+            },
+            chunk_indices=torch.tensor(indices, dtype=torch.int32),
+        )
+
+    workspaces = {}
+    first = _bound_attention_metadata(
+        {"gdn": metadata([0, 1, 9, 9], [[0, 0], [1, 0]])}, 16, 128, workspaces
+    )["gdn"]
+    assert first.num_prefills == 3
+    assert first.num_actual_tokens == first.num_prefill_tokens == 16
+    assert first.prefill_state_indices.tolist() == [1, 2, 0]
+    assert first.prefill_has_initial_state.tolist() == [True, False, False]
+    assert first.nums_dict[8]["batch_ptr"].tolist() == [0, 1, PAD_SLOT_ID, PAD_SLOT_ID]
+    second = _bound_attention_metadata(
+        {"gdn": metadata([0, 7, 8, 8], [[0, 0], [1, 0]])}, 16, 128, workspaces
+    )["gdn"]
+    assert second.chunk_indices is first.chunk_indices
+    assert second.batch_ptr is first.batch_ptr
+    assert second.num_decode_tokens == 0
+
+
+def test_scoring_warmup_drains_native_async_queue():
+    from collections import deque
+
+    from vllm_gr.v1.scoring.warmup import _run_wave
+
+    waiting = deque()
+    batch_queue = deque()
+    steps = []
+
+    def step_fn():
+        if waiting:
+            batch_queue.append(waiting.popleft())
+            return None, True
+        batch_queue.popleft()
+        return {}, False
+
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(has_requests=lambda: bool(waiting)),
+        batch_queue=batch_queue,
+        preprocess_add_request=lambda request: (request,),
+        add_request=waiting.append,
+        step_fn=step_fn,
+        post_step=steps.append,
+    )
+    _run_wave(engine, 0, (16,))
+    assert steps == [True, False]
+    assert not batch_queue
+
+
+@pytest.mark.parametrize(
+    ("dense", "follower", "producer_tokens"),
+    [(False, False, 64), (True, False, 128), (True, True, 64)],
+)
+def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
+    monkeypatch, dense, follower, producer_tokens
+):
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+
+    from vllm_gr.v1.scoring import scheduler as scoring
+
+    engine = _planner()
+    producer = _scoring_row("producer", 256, 192)
+    hot = _scoring_row("hot", 80, 64, 64)
+    engine.use_v2_model_runner = True
+    engine.vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device_type="cuda"),
+        model_config=SimpleNamespace(is_hybrid=not dense),
+    )
+    engine.has_mamba_layers = not dense
+    if dense:
+        split = _split_at_boundary(lambda _scheduler, _request, count, *_: count)
+        engine._mamba_block_aligned_split = lambda *args: split(engine, *args)
+    engine.running = []
+    engine.waiting = FCFSRequestQueue([producer.request])
+    engine.skipped_waiting = FCFSRequestQueue()
+    engine.need_mamba_block_aligned_split = False
+    engine.kv_cache_manager.coordinator.single_type_managers = ()
+    engine.kv_cache_manager.get_computed_blocks = lambda req: (
+        (hot.blocks, hot.computed, 0) if req is hot.request else (producer.blocks, 0, 0)
+    )
+    engine._get_local_prefix_cache_hit = lambda _: None
+    monkeypatch.setattr(scoring, "scoring_graph_token_cap", lambda _: None)
+    monkeypatch.setattr(scoring, "_ephemeral_suffix_plan", lambda *_: (None, None))
+
+    def native_schedule(scheduler, throttle_prefills):
+        del throttle_prefills
+        budget = scheduler.max_num_scheduled_tokens
+        issued = {}
+        for req in list(scheduler.running) + list(scheduler.waiting):
+            if req in scheduler.running:
+                hit = 0
+            else:
+                assert req is scheduler.waiting.pop_request()
+                _, hit, _, _ = scheduler._get_local_prefix_cache_hit(req)
+                scheduler.running.append(req)
+            count = scheduler._mamba_block_aligned_split(req, budget, hit)
+            count = min(count, req.num_prompt_tokens - req.num_computed_tokens - hit)
+            req.num_computed_tokens += hit + count
+            issued[req.request_id] = count
+            budget -= count
+        return SimpleNamespace(
+            num_scheduled_tokens=issued, total_num_scheduled_tokens=sum(issued.values())
+        )
+
+    first = scoring.schedule_scoring(engine, native_schedule, False)
+    assert first.num_scheduled_tokens == {"producer": 128}
+    if follower:
+        sibling = _scoring_row("sibling", 240, 192, prefix="producer")
+        engine.waiting.add_request(sibling.request)
+    engine.waiting.add_request(hot.request)
+    second = scoring.schedule_scoring(engine, native_schedule, False)
+    expected = {"producer": producer_tokens}
+    if producer_tokens < engine.max_num_scheduled_tokens:
+        expected["hot"] = 16
+    assert second.num_scheduled_tokens == expected
+    assert engine._scoring_step_uses == {**dict.fromkeys(expected, 1), "producer": 2}
+    scoring.complete_scoring_step(engine, first)
+    assert engine._scoring_step_uses == dict.fromkeys(expected, 1)
+    scoring.complete_scoring_step(engine, second)
+    assert not engine._scoring_step_uses
+
+
+def test_scoring_defers_aborted_blocks_to_each_pool_until_last_use():
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.core.sched.scheduler_patch import _patch_scoring_block_lifetime
+    from vllm_gr.v1.scoring.scheduler import complete_scoring_step
+
+    class Scheduler:
+        def _request_blocks_can_be_freed(self, request):
+            return True
+
+        def _free_request_blocks(self, request):
+            raise AssertionError("in-flight scoring must retire through its own pools")
+
+    _patch_scoring_block_lifetime(Scheduler)
+    scheduler = Scheduler()
+    scheduler._scoring_in_flight = 2
+    scheduler._scoring_step_uses = {"score": 2}
+    managers = [
+        SimpleNamespace(block_pool=Mock(), pop_blocks_for_free=Mock(return_value=[first, second]))
+        for first, second in ((1, 2), (3, 4))
+    ]
+    scheduler.kv_cache_manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=managers),
+    )
+    req = SimpleNamespace(request_id="score")
+    assert not scheduler._request_blocks_can_be_freed(req)
+    scheduler._free_request_blocks(req)
+    output = SimpleNamespace(num_scheduled_tokens={"score": 16})
+
+    complete_scoring_step(scheduler, output)
+    for manager in managers:
+        manager.block_pool.free_blocks.assert_not_called()
+    complete_scoring_step(scheduler, output)
+    assert scheduler._request_blocks_can_be_freed(req)
+    assert not scheduler._scoring_retired_blocks
+    for manager, expected in zip(managers, ([2, 1], [4, 3]), strict=True):
+        assert list(manager.block_pool.free_blocks.call_args.args[0]) == expected
 
 
 def test_scoring_graph_mode_compile_keeps_inductor_without_cudagraph_padding():
-    from vllm.config.compilation import CompilationMode
-
     native_args = SimpleNamespace(compilation_config=CompilationConfig(), enforce_eager=False)
     gr = GRConfig(
         deployment=DeploymentOptions(
@@ -610,3 +843,110 @@ def test_ephemeral_suffix_skips_physical_kv_block_allocation():
     assert pool.null_block.ref_cnt == null_ref_before
 
 
+def test_newer_misses_never_preempt_older_or_same_bundle_hits():
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+
+    from vllm_gr.v1.scoring import scheduler as scoring
+
+    engine = _planner()
+    sibling_hit = _scoring_row("sibling_hit", 80, 64, 64)
+    sibling_hit.request.arrival_time = 10.0
+    newer_miss = _scoring_row("newer_miss", 192, 128)
+    newer_miss.request.arrival_time = 10.05  # arrived after sibling_hit
+    engine.use_v2_model_runner = True
+    engine.vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device_type="cuda"),
+        model_config=SimpleNamespace(is_hybrid=True),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, splitting_ops=()),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=1
+        ),
+    )
+    engine.has_mamba_layers = True
+    engine.running = []
+    engine.waiting = FCFSRequestQueue([sibling_hit.request, newer_miss.request])
+    engine.skipped_waiting = FCFSRequestQueue()
+    engine.need_mamba_block_aligned_split = True
+    engine.kv_cache_manager.coordinator.single_type_managers = ()
+    engine.kv_cache_manager.get_computed_blocks = lambda req: (
+        (sibling_hit.blocks, 64, 0) if req is sibling_hit.request else (newer_miss.blocks, 0, 0)
+    )
+    engine._get_local_prefix_cache_hit = lambda _: None
+    engine.max_num_scheduled_tokens = 64
+
+    scheduled_order: list[str] = []
+
+    def native_schedule(sched, **_):
+        while sched.waiting:
+            req = sched.waiting.pop_request()
+            scheduled_order.append(req.request_id)
+            break
+        return SimpleNamespace(
+            total_num_scheduled_tokens=16, num_scheduled_tokens={scheduled_order[0]: 16}
+        )
+
+    out = scoring.schedule_scoring(engine, native_schedule, False)
+    assert scheduled_order == ["sibling_hit"]
+    scoring.complete_scoring_step(engine, out)
+
+
+def test_dense_fifo_accounts_for_same_step_shared_doc_publication():
+    scheduler = _planner()
+    scheduler.need_mamba_block_aligned_split = False
+    producer = _scoring_row("producer", 96, 64, prefix="shared_doc")
+    follower = _scoring_row("follower", 96, 64, prefix="shared_doc")
+    trailing_hit = _scoring_row("trailing_hit", 80, 64, 64)
+    # Without same-step publication accounting, producer (96) + follower (96) > 160
+    # would omit trailing_hit; with same-step Doc publication, follower only needs
+    # 32 suffix tokens (96 + 32 + 16 = 144 <= 160), so trailing_hit is reached and pinned.
+    _, admitted, _ = _plan_fifo(scheduler, [], [producer, follower, trailing_hit], 160, 0)
+    assert admitted == [producer, follower, trailing_hit]
+
+
+def test_schedule_scoring_dense_fifo_bounds_lazy_scan(monkeypatch):
+    from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+
+    from vllm_gr.v1.scoring import scheduler as scoring
+
+    monkeypatch.setattr(scoring, "_can_share_prefix_in_forward", lambda _sched: True)
+    engine = _planner()
+    rows = [_scoring_row(f"r{i}", 80, 64, 64) for i in range(6)]
+    engine.use_v2_model_runner = True
+    engine.vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device_type="cuda"),
+        model_config=SimpleNamespace(is_hybrid=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, splitting_ops=()),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, prefill_context_parallel_size=1
+        ),
+    )
+    engine.has_mamba_layers = False
+    engine.running = []
+    engine.waiting = FCFSRequestQueue([r.request for r in rows])
+    engine.skipped_waiting = FCFSRequestQueue()
+    engine.need_mamba_block_aligned_split = False
+    engine.kv_cache_manager.coordinator.single_type_managers = ()
+    lookups = 0
+
+    def get_blocks(req):
+        nonlocal lookups
+        lookups += 1
+        return (rows[0].blocks, 64, 0)
+
+    engine.kv_cache_manager.get_computed_blocks = get_blocks
+    engine._get_local_prefix_cache_hit = lambda _: None
+    engine.max_num_scheduled_tokens = 32
+
+    def native_schedule(sched, **_):
+        admitted: dict[str, int] = {}
+        while sched.waiting and len(admitted) < 2:
+            req = sched.waiting.pop_request()
+            admitted[req.request_id] = 16
+        return SimpleNamespace(total_num_scheduled_tokens=32, num_scheduled_tokens=admitted)
+
+    out = scoring.schedule_scoring(engine, native_schedule, False)
+    assert list(out.num_scheduled_tokens) == ["r0", "r1"]
+    assert lookups <= 3
+    scoring.complete_scoring_step(engine, out)

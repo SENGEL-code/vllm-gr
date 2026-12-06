@@ -38,7 +38,13 @@ def configure_scoring_graphs(native_args: "EngineArgs", gr: "GRConfig") -> None:
             raise ValueError("Full Scoring graphs manage capture independently of native graphs")
         # V2 still prepares the real prefill metadata. GR owns capture and replay
         # because the native full graph manager only captures GDN decode shapes.
-        compilation.mode = CompilationMode.NONE
+        # Full scoring uses the native Triton GDN path for fixed chunk grids.
+        additional = dict(getattr(native_args, "additional_config", None) or {})
+        if additional.get("gdn_prefill_backend", "auto") == "auto":
+            additional["gdn_prefill_backend"] = "triton"
+        native_args.additional_config = additional
+        if compilation.mode is None:
+            compilation.mode = CompilationMode.NONE
         compilation.cudagraph_mode = CUDAGraphMode.NONE
         native_args.compilation_config = compilation
         return
@@ -73,7 +79,23 @@ def scoring_graph_token_cap(config) -> int | None:
     if settings.scoring_graph_mode == "full":
         if config.model_config.enforce_eager:
             return None
-        return settings.scoring_token_buckets[-1]
+        scheduler = config.scheduler_config
+        cap = max(
+            (
+                size
+                for size in settings.scoring_token_buckets
+                if size <= scheduler.max_num_batched_tokens
+            ),
+            default=0,
+        )
+        if not cap:
+            raise ValueError("Full Scoring needs a token bucket within max_num_batched_tokens")
+        if not scheduler.enable_chunked_prefill and cap < config.model_config.max_model_len:
+            raise ValueError(
+                "Full Scoring needs chunked prefill when the largest bucket "
+                "cannot fit max_model_len"
+            )
+        return cap
     compilation = config.compilation_config
     if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE:
         return None

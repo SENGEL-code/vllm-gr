@@ -174,18 +174,21 @@ patches:
     scope: core
     backend_id: null
     owner: vllm_gr/v1/core/sched/scheduler_patch.py and beam_async_scheduler.py
-    shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py
+    shared_helpers: vllm_gr/v1/core/sched/beam_session.py, vllm_gr/v1/beam/dispatch.py, vllm_gr/v1/scoring/scheduler.py, vllm_gr/v1/scoring/gdn_slots.py
     installer: vllm_gr.v1.core.sched.scheduler_patch.apply_scheduler_patch
-    activation: the EngineCore patch plan detects a missing schedule or update_from_output wrapper
+    activation: the EngineCore patch plan detects missing schedule, completion, or scoring block lifetime wrappers
     validator_or_test:
       - vllm_gr.v1.core.sched.scheduler_patch.validate_scheduler_patch
       - tests/v1/engine/test_gr_async_scheduler.py
       - tests/patch/test_patch_initialization.py::test_scheduler_plan_repairs_partial_install
+      - tests/v1/scoring/test_native_scoring.py::test_scoring_schedules_continuation_and_unrelated_hit_before_receipt
+      - tests/v1/scoring/test_native_scoring.py::test_scoring_defers_aborted_blocks_to_each_pool_until_last_use
+      - tests/v1/scoring/test_native_scoring.py::test_gdn_slot_capacity_and_reclamation_are_independent
     process_roles: [engine_core]
-    target: Scheduler.schedule and Scheduler.update_from_output in vllm.v1.core.sched.scheduler
+    target: Scheduler.schedule, update_from_output, _request_blocks_can_be_freed and _free_request_blocks in vllm.v1.core.sched.scheduler, plus reset_prefix_cache on split-pool HybridKVCacheCoordinator instances
     risk: critical
     contract: scheduler-contract
-    removal_condition: explicit upstream scheduler metadata hooks carry grouped Beam state
+    removal_condition: explicit upstream scheduler metadata and resource lifetime hooks support grouped Beam and scoring continuations
 
   - id: GR-PATCH-022
     scope: core
@@ -223,6 +226,7 @@ patches:
       - tests/platforms/test_import_isolation.py
       - tests/kernels/test_beam_batch_switch_reuse.py
       - tests/v1/worker/test_gpu_model_runner_v2_patch.py
+      - tests/v1/scoring/test_native_scoring_cuda.py
       - tests/v1/worker/test_v2_runtime_resources.py
       - tests/kernels/test_gpu_beam_stage_lifecycle.py
       - tests/kernels/test_gr_prefill_v2.py
@@ -240,7 +244,7 @@ patches:
       - tests/tools/test_cuda_stage_typing.py
       - tests/e2e/test_modelrunner_v2_stage_parity_st.py
     process_roles: [gpu_worker]
-    target: vllm.v1.worker.gpu_model_runner.GPUModelRunner, vllm.v1.worker.gpu.model_runner.GPUModelRunner, vllm.v1.worker.gpu_worker.Worker.init_device, and vllm.v1.worker.gpu_worker.Worker.reload_trie
+    target: vllm.v1.worker.gpu_model_runner.GPUModelRunner, vllm.v1.worker.gpu.model_runner.GPUModelRunner, vllm.v1.worker.gpu_worker.Worker.init_device, vllm.v1.worker.gpu_worker.Worker.reload_trie, and vllm.v1.attention.backends.gdn_attn.split_decodes_and_prefills during CUDA scoring graph metadata preparation
     risk: critical
     contract: gpu-model-runner-signatures
     removal_condition: stable upstream grouped input/output, Worker utility, and constraint-backend lifecycle hooks replace private runner mutation

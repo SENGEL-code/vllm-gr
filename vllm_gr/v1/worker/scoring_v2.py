@@ -42,20 +42,6 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
     kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
 
     with scoring_graph_dispatch(runner):
-        if dispatch.prefix is not None:
-            if kvbd is not None:
-                kvbd.execute(
-                    runner,
-                    base_execute,
-                    dispatch.prefix,
-                    *args,
-                    retain_live_leaders=True,
-                    **kwargs,
-                )
-            else:
-                base_execute(dispatch.prefix, *args, **kwargs)
-            advance_scoring_prefix(runner)
-
         if kvbd is not None:
             return kvbd.execute(runner, base_execute, output, *args, **kwargs)
         with scoring_output_pass_context(runner, dispatch):
@@ -66,16 +52,26 @@ def execute_scoring_dispatch(runner, forward, output, *args, **kwargs):
 def scoring_graph_dispatch(runner: Any) -> Iterator[None]:
     settings = GRConfig.from_vllm_config(runner.vllm_config).deployment
     manager = runner.cudagraph_manager
-    if (
+    full = (
         settings.scoring_token_buckets is not None
         and settings.scoring_graph_mode == "full"
-        and manager is not None
-        and can_capture_scoring_backbone(runner)
-    ):
+        and not runner.vllm_config.model_config.enforce_eager
+    )
+    supported = full and manager is not None and can_capture_scoring_backbone(runner)
+    if full and not supported and not settings.scoring_graph_exact_tokens:
+        raise RuntimeError("Full Scoring CUDA Graphs are unavailable for this runner")
+    if supported:
         entry = getattr(runner, "_gr_scoring_backbone", None)
         kvbd = getattr(runner, SCORING_KVBD_ATTR, None)
         # Reinitializing either cache invalidates addresses recorded by the graph.
-        if entry is None or entry[0] is not manager or entry[1].kvbd is not kvbd:
+        if (
+            entry is None
+            or entry[0] is not manager
+            or entry[1].kvbd is not kvbd
+            or entry[1].model is not runner.model
+            or entry[1].cache_config is not runner.kv_cache_config
+        ):
+            assert settings.scoring_token_buckets is not None
             graphs = ScoringBackboneGraphs(
                 runner, settings.scoring_token_buckets, settings.scoring_graph_exact_tokens
             )
@@ -116,23 +112,6 @@ def scoring_graph_dispatch(runner: Any) -> Iterator[None]:
             del manager.dispatch
         else:
             manager.dispatch = prior_override
-
-
-@torch.inference_mode()
-def advance_scoring_prefix(runner: Any) -> None:
-    state = runner.execute_model_state
-    if state is None:
-        raise RuntimeError("Scoring prefix forward did not produce V2 execution state")
-    runner.execute_model_state = None
-
-    # Both forwards use the runner's compute stream. Advance the token
-    # cursors and checkpoint state without sampling or doing a host copy.
-    batch = state.input_batch
-    runner.postprocess_num_computed_tokens(batch)
-    runner.model_state.postprocess_state(
-        batch.idx_mapping, 0, runner.req_states.num_computed_tokens.gpu
-    )
-    runner.kv_connector.post_forward(state.finished_req_ids)
 
 
 @dataclass(frozen=True)
@@ -324,12 +303,12 @@ def _find_scoring_lm_head(runner: Any) -> tuple[Any, Any] | None:
 
 
 def _apply_processor_post(logits: torch.Tensor, processor: Any) -> torch.Tensor:
-    scale = float(getattr(processor, "scale", 1.0))
-    if scale != 1.0:
-        logits = logits * scale
     soft_cap = getattr(processor, "soft_cap", None)
     if soft_cap is not None:
         logits = torch.tanh(logits / soft_cap) * soft_cap
+    scale = float(getattr(processor, "scale", 1.0))
+    if scale != 1.0:
+        logits = logits * scale
     return logits
 
 
@@ -365,16 +344,37 @@ def _compute_selected_raw_logits(
         _, w_sub, b_sub = cached
         if w_sub.dtype != head_dtype:
             w_sub = w_sub.to(head_dtype)
+        if b_sub is not None and b_sub.dtype != head_dtype:
+            b_sub = b_sub.to(head_dtype)
         out = torch.nn.functional.linear(x, w_sub, b_sub)
         return _apply_processor_post(out, processor).float()
 
-    unique_ids, inverse = torch.unique(active_ids, sorted=True, return_inverse=True)
-    if unique_ids.numel() > 2048:
+    unique_list = sorted({tid for r in readouts for tid in (r.token_ids[0], *r.token_ids)})
+    if len(unique_list) > 2048:
         return None
+    col_map = {tid: idx for idx, tid in enumerate(unique_list)}
+    width = active_ids.shape[1]
+    inv_rows = []
+    for r in readouts:
+        term = r.token_ids[0]
+        padded_ids = [term, *r.token_ids, *([term] * (width - 1 - len(r.token_ids)))]
+        inv_rows.append([col_map[tid] for tid in padded_ids])
+    unique_ids = _ring_h2d_1d(
+        runner, "_gr_scoring_unique_ring", np.asarray(unique_list, dtype=np.int64), weight.device
+    )
+    inv_flat = _ring_h2d_1d(
+        runner,
+        "_gr_scoring_inv_ring",
+        np.asarray(inv_rows, dtype=np.int64).reshape(-1),
+        weight.device,
+    )
+    inverse = inv_flat.view(len(readouts), width)
     w_sub = weight.index_select(0, unique_ids)
     if w_sub.dtype != head_dtype:
         w_sub = w_sub.to(head_dtype)
-    b_sub = bias.index_select(0, unique_ids) if isinstance(bias, torch.Tensor) else None
+    b_sub = (
+        bias.index_select(0, unique_ids).to(head_dtype) if isinstance(bias, torch.Tensor) else None
+    )
     out = torch.nn.functional.linear(x, w_sub, b_sub)
     out = _apply_processor_post(out, processor)
     return out.gather(1, inverse).float()
@@ -414,6 +414,36 @@ def _readout_values(
     return values
 
 
+_RING_SLOTS = 4
+
+
+def _ring_h2d_1d(
+    runner: Any, attr_name: str, values_np: np.ndarray, device: torch.device
+) -> torch.Tensor:
+    count = int(values_np.shape[0])
+    if device.type != "cuda":
+        return torch.from_numpy(np.array(values_np, copy=True)).to(device=device)
+    capacity = max(count, int(getattr(runner, "max_num_reqs", count) or count), 16)
+    ring = getattr(runner, attr_name, None)
+    if ring is None or ring[0] < capacity or ring[2][0].device != device:
+        alloc = max(capacity, 128)
+        cpus = [
+            torch.empty(alloc, dtype=torch.int64, device="cpu", pin_memory=True)
+            for _ in range(_RING_SLOTS)
+        ]
+        gpus = [torch.empty(alloc, dtype=torch.int64, device=device) for _ in range(_RING_SLOTS)]
+        ring = [alloc, cpus, gpus, 0]
+        setattr(runner, attr_name, ring)
+    slot = ring[3] & (_RING_SLOTS - 1)
+    ring[3] += 1
+    cpu_buf = ring[1][slot]
+    gpu_buf = ring[2][slot]
+    if count:
+        cpu_buf.numpy()[:count] = values_np
+        gpu_buf[:count].copy_(cpu_buf[:count], non_blocking=True)
+    return gpu_buf[:count]
+
+
 def _score_prefill(
     runner: Any,
     hidden_states: torch.Tensor,
@@ -440,33 +470,47 @@ def _score_prefill(
 
     logprobs_tensors = None
     if completed.size:
-        # Only the final prompt chunk needs LM-head projection.
         final_positions = batch.logits_indices[: batch.num_reqs]
-        active_ids = token_ids
-        active_readouts: Sequence[_Readout] = readouts
-        rows = None
-        if completed.size != batch.num_reqs:
-            rows = torch.as_tensor(completed, device=hidden_states.device)
-            final_positions = final_positions.index_select(0, rows)
-            active_ids = token_ids.index_select(0, rows)
-            active_readouts = [readouts[i] for i in completed]
-
-        modes = [r.output_type for r in active_readouts]
-        if pruned:
-            final_hidden = hidden_states.index_select(0, rows) if rows is not None else hidden_states
-        else:
-            final_hidden = hidden_states[final_positions]
+        first_labels = readouts[0].token_ids
+        uniform_raw = all(
+            r.output_type == "raw_logits" and r.token_ids == first_labels for r in readouts
+        )
         values = None
-        if all(mode == "raw_logits" for mode in modes):
-            values = _compute_selected_raw_logits(runner, final_hidden, active_ids, active_readouts)
+        if uniform_raw:
+            all_hidden = hidden_states if pruned else hidden_states[final_positions]
+            values = _compute_selected_raw_logits(runner, all_hidden, token_ids, readouts)
         if values is None:
-            logits = runner.model.compute_logits(final_hidden)
-            values = _readout_values(logits, active_ids, modes)
-        if rows is not None:
-            # Restore the original V2 rows for partially completed batches.
-            padded = values.new_zeros(token_ids.shape)
-            padded.index_copy_(0, rows, values)
-            values = padded
+            # Only the final prompt chunk needs full-vocab LM-head projection.
+            active_ids = token_ids
+            active_readouts: Sequence[_Readout] = readouts
+            rows = None
+            if completed.size != batch.num_reqs:
+                rows = _ring_h2d_1d(
+                    runner, "_gr_scoring_rows_ring", completed, hidden_states.device
+                )
+                final_positions = final_positions.index_select(0, rows)
+                active_ids = token_ids.index_select(0, rows)
+                active_readouts = [readouts[i] for i in completed]
+
+            modes = [r.output_type for r in active_readouts]
+            if pruned:
+                final_hidden = (
+                    hidden_states.index_select(0, rows) if rows is not None else hidden_states
+                )
+            else:
+                final_hidden = hidden_states[final_positions]
+            if all(mode == "raw_logits" for mode in modes):
+                values = _compute_selected_raw_logits(
+                    runner, final_hidden, active_ids, active_readouts
+                )
+            if values is None:
+                logits = runner.model.compute_logits(final_hidden)
+                values = _readout_values(logits, active_ids, modes)
+            if rows is not None:
+                # Restore the original V2 rows for partially completed batches.
+                padded = values.new_zeros(token_ids.shape)
+                padded.index_copy_(0, rows, values)
+                values = padded
 
         logprobs_tensors = LogprobsTensors(token_ids_i32, values, ranks)
 

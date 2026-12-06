@@ -43,10 +43,9 @@ class _EphemeralAttnPlan:
     def get_prefix_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
         if self._cached_prefix_block_table is None:
             assert self.leader_rows_gpu is not None
-            self._cached_prefix_block_table = (
-                block_table.index_select(0, self.leader_rows_gpu)[:, : self.max_prefix_blocks]
-                .contiguous()
-            )
+            self._cached_prefix_block_table = block_table.index_select(0, self.leader_rows_gpu)[
+                :, : self.max_prefix_blocks
+            ].contiguous()
         return self._cached_prefix_block_table
 
 
@@ -320,9 +319,7 @@ def bind_scoring_output_batch(runner: Any, batch: Any, batch_desc: Any) -> None:
     cu_q_np = batch.query_start_loc_np[: B + 1]
     num_tokens = int(cu_q_np[B])
     max_q = (
-        int(batch.max_query_len)
-        if batch.max_query_len is not None
-        else int(np.diff(cu_q_np).max())
+        int(batch.max_query_len) if batch.max_query_len is not None else int(np.diff(cu_q_np).max())
     )
     p_lens = [boundaries[rid] for rid in req_ids]
 
@@ -391,11 +388,32 @@ def bind_scoring_output_batch(runner: Any, batch: Any, batch_desc: Any) -> None:
         max_prefix_q = max(max_prefix_q, q_sum)
         max_prefix_kv = max(max_prefix_kv, p_len)
 
+    def _dma(attr: str, arr: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+        n = int(arr.shape[0])
+        if device.type != "cuda":
+            return torch.from_numpy(np.array(arr, copy=True)).to(device=device, dtype=dtype)
+        ring = getattr(runner, attr, None)
+        if ring is None or ring[0] < n or ring[2][0].device != device:
+            alloc = max(n, 256)
+            cpus = [
+                torch.empty(alloc, dtype=dtype, device="cpu", pin_memory=True) for _ in range(4)
+            ]
+            gpus = [torch.empty(alloc, dtype=dtype, device=device) for _ in range(4)]
+            ring = [alloc, cpus, gpus, 0]
+            setattr(runner, attr, ring)
+        slot = ring[3] & 3
+        ring[3] += 1
+        c_buf, g_buf = ring[1][slot], ring[2][slot]
+        if n:
+            c_buf.numpy()[:n] = arr
+            g_buf[:n].copy_(c_buf[:n], non_blocking=True)
+        return g_buf[:n]
+
     if perm_slices is not None:
         perm_np = np.concatenate(perm_slices)
         unperm_np = np.argsort(perm_np, kind="stable").astype(np.int64, copy=False)
-        token_perm_gpu = torch.from_numpy(perm_np).to(device=device, non_blocking=True)
-        token_unperm_gpu = torch.from_numpy(unperm_np).to(device=device, non_blocking=True)
+        token_perm_gpu = _dma("_gr_ephem_perm_ring", perm_np, torch.int64)
+        token_unperm_gpu = _dma("_gr_ephem_unperm_ring", unperm_np, torch.int64)
 
     mc = runner.model_config
     tp = runner.parallel_config.tensor_parallel_size
@@ -413,9 +431,9 @@ def bind_scoring_output_batch(runner: Any, batch: Any, batch_desc: Any) -> None:
         mode="cascade",
         num_tokens=num_tokens,
         max_q=max_q,
-        cu_prefix_q=torch.from_numpy(cu_prefix_q_np).to(device=device, non_blocking=True),
-        prefix_kv_lens=torch.from_numpy(prefix_kv_np).to(device=device, non_blocking=True),
-        leader_rows_gpu=torch.from_numpy(leader_rows_np).to(device=device, non_blocking=True),
+        cu_prefix_q=_dma("_gr_ephem_cu_q_ring", cu_prefix_q_np, torch.int32),
+        prefix_kv_lens=_dma("_gr_ephem_kv_ring", prefix_kv_np, torch.int32),
+        leader_rows_gpu=_dma("_gr_ephem_leaders_ring", leader_rows_np, torch.int64),
         max_prefix_q=max_prefix_q,
         max_prefix_kv=max_prefix_kv,
         max_prefix_blocks=max_prefix_kv // block_size,

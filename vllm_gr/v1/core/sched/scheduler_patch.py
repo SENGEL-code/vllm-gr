@@ -15,6 +15,7 @@ _SCHEDULER_UPDATE_PATCH_MARKER = "_vllm_gr_update_from_output_patch"
 _GR_FINALIZING_IDS_ATTR = "_gr_v1_finalizing_request_ids"
 _GR_NATIVE_UPDATE_IDS_ATTR = "_gr_v1_native_update_request_ids"
 _GR_RESET_PREFIX_CACHE_PATCH_MARKER = "_vllm_gr_v1_reset_prefix_cache"
+_SCORING_FREE_MARKER = "_gr_scoring_deferred_free"
 _GR_SCHEDULE_PATCH_DEPTH_ATTR = "_vllm_gr_schedule_patch_depth"
 
 
@@ -87,9 +88,7 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
 
     @wraps(original_reset)
     def patched_reset_prefix_cache(self, *args, **kwargs):
-        if int(getattr(self, "_scoring_in_flight", 0)) > 0 or getattr(
-            self, "_scoring_dispatch_pending", False
-        ):
+        if getattr(self, "_scoring_in_flight", 0):
             return False
         reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
         from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
@@ -115,6 +114,36 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
     scheduler_cls.reset_prefix_cache = patched_reset_prefix_cache
 
 
+def _patch_scoring_block_lifetime(scheduler_cls) -> None:
+    native_free = scheduler_cls._free_request_blocks
+    if getattr(native_free, _SCORING_FREE_MARKER, False):
+        return
+    native_can_free = scheduler_cls._request_blocks_can_be_freed
+
+    @wraps(native_can_free)
+    def can_free(self, request):
+        if request.request_id in getattr(self, "_scoring_step_uses", ()):
+            return False
+        return native_can_free(self, request)
+
+    @wraps(native_free)
+    def free(self, request):
+        request_id = request.request_id
+        if request_id not in getattr(self, "_scoring_step_uses", ()):
+            return native_free(self, request)
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        if not hasattr(self, "_scoring_retired_blocks"):
+            self._scoring_retired_blocks = {}
+        self._scoring_retired_blocks[request_id] = tuple(
+            (manager.block_pool, manager.pop_blocks_for_free(request_id)) for manager in managers
+        )
+
+    setattr(can_free, _SCORING_FREE_MARKER, True)
+    setattr(free, _SCORING_FREE_MARKER, True)
+    scheduler_cls._request_blocks_can_be_freed = can_free
+    scheduler_cls._free_request_blocks = free
+
+
 def apply_scheduler_patch():
     """Install the native scheduler hooks for Beam dispatch and completion."""
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -136,14 +165,13 @@ def apply_scheduler_patch():
     install_scoring_cache_policy(Scheduler)
     install_gdn_slot_pool(Scheduler)
     install_gr_scheduler_methods(Scheduler)
+    _patch_scoring_block_lifetime(Scheduler)
 
     if not getattr(Scheduler.has_requests, "_gr_retirement_work", False):
         original_has_requests = Scheduler.has_requests
 
         @wraps(original_has_requests)
         def has_requests(self):
-            if getattr(self, "_scoring_dispatch_pending", False):
-                return False
             in_flight = int(getattr(self, "_scoring_in_flight", 0))
             if in_flight > 0:
                 async_enabled = bool(
@@ -157,10 +185,12 @@ def apply_scheduler_patch():
                     1 for req in running if req.num_computed_tokens >= req.num_prompt_tokens
                 )
                 unfinished = len(running) - in_flight_done
-                if unfinished > 0 or in_flight_done >= getattr(self, "max_num_running_reqs", 0):
-                    return False
-                if not getattr(self, "waiting", None) and not getattr(
-                    self, "skipped_waiting", None
+                if unfinished == 0 and (
+                    in_flight_done >= getattr(self, "max_num_running_reqs", 0)
+                    or (
+                        not getattr(self, "waiting", None)
+                        and not getattr(self, "skipped_waiting", None)
+                    )
                 ):
                     return False
             return original_has_requests(self) or has_gr_cleanup_work(self)
@@ -174,6 +204,8 @@ def apply_scheduler_patch():
         @wraps(original_add_request)
         def patched_add_request(self, request):
             self._scoring_async_stalled = False
+            if request.request_id in getattr(self, "_scoring_retired_blocks", ()):
+                raise ValueError(f"Scoring request is still retiring: {request.request_id}")
             batch_request = getattr(request, "gr_batch_request", None)
             sessions = getattr(self, "_gr_v1_sessions", {})
             if (batch_request is None and sessions) or (
@@ -183,7 +215,8 @@ def apply_scheduler_patch():
                 )
             ):
                 raise GRAdmissionError(
-                    "Asynchronous scheduling requests cannot mix with ordinary or legacy Beam requests"
+                    "Asynchronous scheduling requests cannot mix with ordinary "
+                    "or legacy Beam requests"
                 )
             if batch_request is not None:
                 member_index = getattr(request, "gr_batch_member_index", None)
@@ -518,31 +551,11 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
-        from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR, prefix_receipt
+        from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR, complete_scoring_step
 
-        dispatch = getattr(scheduler_output, SCORING_DISPATCH_ATTR, None)
-        if dispatch is not None:
-            prefix_outputs = {}
-            if dispatch.prefix is not None:
-                # The suffix receipt fences both stages on the same stream.
-                prefix_outputs = _original_update(
-                    self, dispatch.prefix, prefix_receipt(dispatch.prefix)
-                )
-            result = _original_update(self, scheduler_output, model_runner_output, *args, **kwargs)
-            for client, prefix_output in prefix_outputs.items():
-                if client not in result:
-                    result[client] = prefix_output
-                    continue
-                suffix_output = result[client]
-                suffix_output.outputs[:0] = prefix_output.outputs
-                if prefix_output.finished_requests:
-                    suffix_output.finished_requests = (
-                        suffix_output.finished_requests or set()
-                    ) | prefix_output.finished_requests
-            self._scoring_in_flight = max(0, int(getattr(self, "_scoring_in_flight", 1)) - 1)
-            self._scoring_async_stalled = False
-            self._scoring_dispatch_pending = False
-            return result
+        if getattr(scheduler_output, SCORING_DISPATCH_ATTR, None) is not None:
+            complete_scoring_step(self, scheduler_output)
+            return _original_update(self, scheduler_output, model_runner_output, *args, **kwargs)
 
         retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
@@ -623,7 +636,12 @@ def validate_scheduler_patch() -> str | None:
     if getattr(Scheduler.schedule, _SCHEDULER_PATCH_MARKER, False) and getattr(
         Scheduler.update_from_output, _SCHEDULER_UPDATE_PATCH_MARKER, False
     ):
-        if scoring_cache_policy_installed(Scheduler) and gdn_slot_pool_installed(Scheduler):
+        if (
+            scoring_cache_policy_installed(Scheduler)
+            and gdn_slot_pool_installed(Scheduler)
+            and getattr(Scheduler._request_blocks_can_be_freed, _SCORING_FREE_MARKER, False)
+            and getattr(Scheduler._free_request_blocks, _SCORING_FREE_MARKER, False)
+        ):
             return None
         return "Native scoring cache hook is missing"
     return "Scheduler Beam dispatch or completion hook is missing"

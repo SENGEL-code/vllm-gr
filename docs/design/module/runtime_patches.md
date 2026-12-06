@@ -91,13 +91,16 @@ EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 
-## GR-PATCH-010 — Scheduler Beam Override
+## GR-PATCH-010 — Scheduler Beam and Scoring Overrides
 
 Scope: `core`; backend ID: `null`
 
 Scheduling attaches Beam stage and retirement metadata to native scheduler
 outputs. Logical token accounting and outstanding worker receipts must agree
-before the next owner can be admitted.
+before the next owner can be admitted. CUDA scoring tracks each in-flight
+request through native scheduling and output completion. Its block
+lifetime hooks defer reclamation to the owning pools and prevent
+preemption from reusing blocks while their last step is outstanding.
 
 ## GR-PATCH-022 — Prefix-cache hash memoization
 
@@ -113,7 +116,9 @@ Scope: `backend`; backend ID: `cuda`
 
 CUDA ModelRunner V1 and V2 adapt native input preparation, stage execution and
 output completion. Request ordering, graph-visible storage and native lifecycle
-boundaries have to agree. See the [runner contract](model_runner_v2.md).
+boundaries have to agree. CUDA V2 scoring prepares GDN metadata with the
+prefill path for every query length within a full graph token bucket.
+See the [runner contract](model_runner_v2.md).
 
 ## GR-PATCH-012 — NPU ModelRunner Override
 
