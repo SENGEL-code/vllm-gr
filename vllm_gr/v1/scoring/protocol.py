@@ -9,6 +9,7 @@ from typing import Literal, cast
 
 ScoringOutputType = Literal["raw_logits", "logprobs"]
 SCORING_ARGS_KEY = "vllm_gr_native_scoring"
+SCORING_GROUP_KEY = "vllm_gr_scoring_group"
 
 
 @dataclass(frozen=True)

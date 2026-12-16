@@ -210,11 +210,19 @@ class GRLLM(LLM):
         readout_token_ids: Sequence[int],
         *,
         output_type: "ScoringOutputType" = "raw_logits",
+        reserve_cold_prefixes: bool = False,
     ) -> list["ScoringResult"]:
-        """Score the next token at the last prompt position in input order."""
+        """Score the next token at the last prompt position in input order.
+
+        Set `reserve_cold_prefixes` for a single group of candidates to let
+        synchronous Hybrid scheduling prioritize cold prefixes when it predicts
+        fewer forward passes. Reordering can change floating-point scores and rankings.
+        """
         from vllm_gr.v1.scoring.offline import run_score_batch
 
-        return run_score_batch(self, items, readout_token_ids, output_type)
+        return run_score_batch(
+            self, items, readout_token_ids, output_type, reserve_cold_prefixes=reserve_cold_prefixes
+        )
 
     def _create_beam_search_client(self) -> "BeamSearchFrontend":
         """Create the offline A2 request/session adapter."""

@@ -14,6 +14,7 @@ from vllm.v1.engine import EngineCoreRequest
 
 from .protocol import (
     SCORING_ARGS_KEY,
+    SCORING_GROUP_KEY,
     ScoringOutputType,
     ScoringRequest,
     ScoringResult,
@@ -32,7 +33,11 @@ def run_score_batch(
     items: Sequence[ScoringRequest],
     readout_token_ids: Sequence[int],
     output_type: ScoringOutputType,
+    *,
+    reserve_cold_prefixes: bool = False,
 ) -> list[ScoringResult]:
+    if type(reserve_cold_prefixes) is not bool:
+        raise ValueError("reserve_cold_prefixes must be a boolean")
     if not items:
         raise ValueError("A scoring batch must contain at least one item")
 
@@ -77,12 +82,14 @@ def run_score_batch(
         # EngineCore, bypassing renderer, deepcopy, and Logprob dict creation.
         sampling = params_by_boundary.get(boundary)
         if sampling is None:
-            extra_args = {
+            extra_args: dict[str, object] = {
                 SCORING_ARGS_KEY: {
                     "cacheable_prefix_len": boundary,
                     "output_type": output_type,
                 }
             }
+            if reserve_cold_prefixes:
+                extra_args[SCORING_GROUP_KEY] = [batch_seq, len(items)]
             parse_scoring_args(extra_args, len(tokens))
             sampling = SamplingParams(
                 max_tokens=1,

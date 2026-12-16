@@ -11,7 +11,12 @@ import torch
 from vllm.config import CompilationConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
 
 from vllm_gr.config import GRConfig
 from vllm_gr.config.models import DeploymentOptions
@@ -23,7 +28,11 @@ from vllm_gr.v1.scoring.cache_policy import (
 )
 from vllm_gr.v1.scoring.gdn_slots import partition_gdn_slots
 from vllm_gr.v1.scoring.graph_policy import configure_scoring_graphs
-from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, parse_scoring_args
+from vllm_gr.v1.scoring.protocol import (
+    SCORING_ARGS_KEY,
+    SCORING_GROUP_KEY,
+    parse_scoring_args,
+)
 from vllm_gr.v1.scoring.scheduler import _pack_waiting, _plan_fifo, _Row
 from vllm_gr.v1.worker import scoring_v2
 
@@ -49,6 +58,57 @@ def request(boundary, output_type="raw_logits"):
 def test_invalid_boundary(boundary):
     with pytest.raises(ValueError, match="cacheable_prefix_len"):
         parse_scoring_args(request(boundary).sampling_params.extra_args, 112)
+
+
+def test_offline_reservation_marks_only_one_call_and_preserves_output_order():
+    from vllm_gr import GRLLM
+    from vllm_gr.v1.scoring import ScoringRequest
+
+    pending = []
+
+    def get_output():
+        outputs = [
+            SimpleNamespace(
+                request_id=req.request_id,
+                prefill_stats=None,
+                finished=True,
+                new_logprobs=SimpleNamespace(logprobs=np.array([[0, i]])),
+            )
+            for i, req in enumerate(pending)
+        ]
+        return SimpleNamespace(outputs=outputs[::-1])
+
+    config = SimpleNamespace(
+        device_config=SimpleNamespace(device_type="cuda"),
+        use_v2_model_runner=True,
+        speculative_config=None,
+        kv_transfer_config=None,
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, prefill_context_parallel_size=1, data_parallel_size=1
+        ),
+        model_config=SimpleNamespace(max_model_len=128, enable_return_routed_experts=False),
+    )
+    engine = SimpleNamespace(
+        vllm_config=config,
+        has_unfinished_requests=lambda: False,
+        engine_core=SimpleNamespace(add_request=pending.append, get_output=get_output),
+    )
+    llm = SimpleNamespace(llm_engine=engine, model_config=SimpleNamespace(get_vocab_size=lambda: 8))
+    items = [ScoringRequest([i] * 64, boundary) for i, boundary in enumerate([16, 32, 16])]
+    with pytest.raises(ValueError, match="reserve_cold_prefixes"):
+        GRLLM.score_batch(llm, items, [1], reserve_cold_prefixes="false")
+
+    def submit(**kwargs):
+        pending.clear()
+        results = GRLLM.score_batch(llm, items, [1], **kwargs)
+        assert [r.values for r in results] == [(0,), (1,), (2,)]
+        return [r.sampling_params.extra_args.get(SCORING_GROUP_KEY) for r in pending]
+
+    assert submit() == [None] * 3
+    first = submit(reserve_cold_prefixes=True)
+    assert first[0][1] == 3 and first == [first[0]] * 3
+    assert submit(reserve_cold_prefixes=True)[0] != first[0]
+    assert submit(reserve_cold_prefixes=False) == [None] * 3
 
 
 def test_prefix_read_and_publish_use_native_boundaries():
@@ -661,20 +721,13 @@ def test_scoring_warmup_drains_native_async_queue():
     assert not batch_queue
 
 
-@pytest.mark.parametrize(
-    ("dense", "follower", "producer_tokens"),
-    [(False, False, 64), (True, False, 128), (True, True, 64)],
-)
-def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
-    monkeypatch, dense, follower, producer_tokens
-):
+def _scoring_engine(monkeypatch, *, dense=False):
     from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 
     from vllm_gr.v1.scoring import scheduler as scoring
 
     engine = _planner()
-    producer = _scoring_row("producer", 256, 192)
-    hot = _scoring_row("hot", 80, 64, 64)
+    engine.cache_config = SimpleNamespace(mamba_cache_mode="align", block_size=16)
     engine.use_v2_model_runner = True
     engine.vllm_config = SimpleNamespace(
         device_config=SimpleNamespace(device_type="cuda"),
@@ -685,13 +738,10 @@ def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
         split = _split_at_boundary(lambda _scheduler, _request, count, *_: count)
         engine._mamba_block_aligned_split = lambda *args: split(engine, *args)
     engine.running = []
-    engine.waiting = FCFSRequestQueue([producer.request])
+    engine.waiting = FCFSRequestQueue()
     engine.skipped_waiting = FCFSRequestQueue()
     engine.need_mamba_block_aligned_split = False
     engine.kv_cache_manager.coordinator.single_type_managers = ()
-    engine.kv_cache_manager.get_computed_blocks = lambda req: (
-        (hot.blocks, hot.computed, 0) if req is hot.request else (producer.blocks, 0, 0)
-    )
     engine._get_local_prefix_cache_hit = lambda _: None
     monkeypatch.setattr(scoring, "scoring_graph_token_cap", lambda _: None)
     monkeypatch.setattr(scoring, "_ephemeral_suffix_plan", lambda *_: (None, None))
@@ -716,6 +766,25 @@ def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
             num_scheduled_tokens=issued, total_num_scheduled_tokens=sum(issued.values())
         )
 
+    return engine, native_schedule
+
+
+@pytest.mark.parametrize(
+    ("dense", "follower", "producer_tokens"),
+    [(False, False, 64), (True, False, 128), (True, True, 64)],
+)
+def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
+    monkeypatch, dense, follower, producer_tokens
+):
+    from vllm_gr.v1.scoring import scheduler as scoring
+
+    engine, native_schedule = _scoring_engine(monkeypatch, dense=dense)
+    producer = _scoring_row("producer", 256, 192)
+    hot = _scoring_row("hot", 80, 64, 64)
+    engine.waiting.add_request(producer.request)
+    engine.kv_cache_manager.get_computed_blocks = lambda req: (
+        (hot.blocks, hot.computed, 0) if req is hot.request else (producer.blocks, 0, 0)
+    )
     first = scoring.schedule_scoring(engine, native_schedule, False)
     assert first.num_scheduled_tokens == {"producer": 128}
     if follower:
@@ -732,6 +801,105 @@ def test_scoring_schedules_continuation_and_unrelated_hit_before_receipt(
     assert engine._scoring_step_uses == dict.fromkeys(expected, 1)
     scoring.complete_scoring_step(engine, second)
     assert not engine._scoring_step_uses
+
+
+def _scoring_group(monkeypatch, rows, *, reserve=True):
+    from vllm_gr.v1.scoring import scheduler as scoring
+
+    engine, native_schedule = _scoring_engine(monkeypatch)
+    engine.scheduler_config.async_scheduling = False
+    by_id = {r.request.request_id: r for r in rows}
+    published = set()
+    for row in rows:
+        req = row.request
+        req.num_preemptions = 0
+        if reserve:
+            req.sampling_params.extra_args[SCORING_GROUP_KEY] = [7, len(rows)]
+        engine.waiting.add_request(req)
+
+    def lookup(req):
+        row = by_id[req.request_id]
+        hit = row.boundary if req.block_hashes[0] in published else row.computed
+        return row.blocks, hit, 0
+
+    engine.kv_cache_manager.get_computed_blocks = lookup
+
+    def step():
+        out = scoring.schedule_scoring(engine, native_schedule, False)
+        scoring.complete_scoring_step(engine, out)
+        # Siblings may see a checkpoint only after the producing step completes.
+        for req in engine.running:
+            if req.num_computed_tokens >= req.boundary:
+                published.add(req.block_hashes[0])
+        engine.running = [r for r in engine.running if r.num_computed_tokens < r.num_prompt_tokens]
+        return out.num_scheduled_tokens
+
+    return engine, step
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_scoring_reserves_one_shared_checkpoint_and_packs_a_smaller_hit(monkeypatch, reserve):
+    rows = [
+        _scoring_row("large", 128, 64, 64),
+        _scoring_row("small", 96, 64, 64),
+        _scoring_row("cold", 112, 80),
+        _scoring_row("sibling", 112, 80, prefix="cold"),
+    ]
+    engine, step = _scoring_group(monkeypatch, rows, reserve=reserve)
+    if reserve:
+        # After the checkpoint only 48 tokens fit. Defer the large hit and
+        # fill the remaining space with the small one to fit step two exactly.
+        assert step() == {"cold": 80, "small": 32}
+        assert step() == {"cold": 32, "large": 64, "sibling": 32}
+    else:
+        assert step() == {"large": 64, "small": 32, "cold": 32}
+        assert step() == {"cold": 48}
+        assert step() == {"cold": 32, "sibling": 32}
+    assert not engine.waiting and not engine.running
+
+
+@pytest.mark.parametrize(
+    ("boundary", "cached", "suffix"),
+    [
+        pytest.param(96, 16, 16, id="partial-hit"),
+        pytest.param(64, 0, 16, id="already-fits"),
+        pytest.param(144, 0, 16, id="prefix-exceeds-budget"),
+        pytest.param(80, 0, 80, id="suffixes-need-another-step"),
+    ],
+)
+def test_scoring_keeps_hits_first_without_a_two_step_plan(monkeypatch, boundary, cached, suffix):
+    hot = _scoring_row("hot", 128, 64, 64)
+    cold = _scoring_row("cold", boundary + suffix, boundary, cached)
+    _, step = _scoring_group(monkeypatch, [hot, cold])
+    assert list(step().items()) == [("hot", 64), ("cold", 64)]
+
+
+def test_scoring_keeps_hit_order_when_skipping_one_hit_leaves_room_for_the_prefix(monkeypatch):
+    rows = [
+        _scoring_row("small", 128, 64, 64),
+        _scoring_row("large", 144, 64, 64),
+        _scoring_row("cold", 80, 64),
+    ]
+    _, step = _scoring_group(monkeypatch, rows)
+    assert list(step().items()) == [("small", 64), ("cold", 64)]
+    assert step() == {"cold": 16, "large": 80}
+
+
+@pytest.mark.parametrize("guard", ["incomplete", "different-group", "async", "preempted"])
+def test_scoring_requires_a_complete_fresh_synchronous_group(monkeypatch, guard):
+    hot = _scoring_row("hot", 128, 64, 64)
+    cold = _scoring_row("cold", 96, 80)
+    engine, step = _scoring_group(monkeypatch, [hot, cold])
+    if guard == "incomplete":
+        for row in (hot, cold):
+            row.request.sampling_params.extra_args[SCORING_GROUP_KEY] = [7, 3]
+    elif guard == "different-group":
+        cold.request.sampling_params.extra_args[SCORING_GROUP_KEY] = [8, 2]
+    elif guard == "async":
+        engine.scheduler_config.async_scheduling = True
+    else:
+        cold.request.num_preemptions = 1
+    assert list(step().items()) == [("hot", 64), ("cold", 64)]
 
 
 def test_scoring_defers_aborted_blocks_to_each_pool_until_last_use():
