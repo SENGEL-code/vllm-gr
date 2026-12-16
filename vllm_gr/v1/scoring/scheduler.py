@@ -23,6 +23,7 @@ from vllm_gr.config import GRConfig
 from .cache_policy import aligned_scoring_boundary, scoring_boundary
 from .gdn_kvbd import attach_kvbd_rows
 from .graph_policy import scoring_graph_token_cap
+from .protocol import SCORING_GROUP_KEY
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -209,6 +210,79 @@ class _StepCapacity:
         return True
 
 
+def _should_reserve_cold_prefixes(
+    scheduler: "Scheduler",
+    groups: dict[_Lane, list[_Row]],
+    budget: int,
+    row_limit: int,
+) -> bool:
+    """Predict a two-step finish for one complete, opt-in Hybrid scoring batch."""
+    hits, misses = groups["hit"], groups["miss"]
+    if not hits or not misses:
+        return False
+    group = hits[0].request.sampling_params.extra_args.get(SCORING_GROUP_KEY)
+    size = len(hits) + len(misses)
+    config = scheduler.scheduler_config
+    if (
+        not isinstance(group, list)
+        or len(group) != 2
+        or group[1] != size
+        or size > row_limit
+        or size != len(scheduler.waiting)
+        or scheduler.skipped_waiting
+        or config.async_scheduling
+        or not config.enable_chunked_prefill
+        or config.long_prefill_token_threshold
+        or not scheduler.kv_cache_manager.enable_caching
+        or not scheduler.has_mamba_layers
+        or scheduler.cache_config.mamba_cache_mode != "align"
+    ):
+        return False
+
+    for row in chain(hits, misses):
+        req = row.request
+        if (
+            req.sampling_params.extra_args.get(SCORING_GROUP_KEY) != group
+            or req.num_computed_tokens
+            or getattr(req, "num_preemptions", 0)
+            or getattr(req, "skip_reading_prefix_cache", False)
+            or row.shared_prefix_boundary
+        ):
+            return False
+
+    # Count each checkpoint once, but every sibling needs its own readout.
+    producers = set()
+    prefix_tokens = second_step = 0
+    for row in misses:
+        if row.computed or not row.boundary:
+            return False
+        key = _prefix_key(scheduler, row)
+        if key is None:
+            return False
+        if key not in producers:
+            producers.add(key)
+            prefix_tokens += row.boundary
+            if prefix_tokens > budget or _step_tokens(scheduler, row, budget) != row.boundary:
+                return False
+        second_step += row.request.num_prompt_tokens - row.boundary
+
+    # Mirror the packer's skip-and-continue rule for short hits in both orders.
+    # Summing all hits would mispredict a baseline that skips a large suffix.
+    baseline_left = budget
+    reserved_left = budget - prefix_tokens
+    for row in hits:
+        suffix = row.request.num_prompt_tokens - row.computed
+        if suffix > budget:
+            return False
+        if suffix <= baseline_left:
+            baseline_left -= suffix
+        if suffix <= reserved_left:
+            reserved_left -= suffix
+        else:
+            second_step += suffix
+    return baseline_left < prefix_tokens and second_step <= budget
+
+
 def _pack_waiting(
     scheduler: "Scheduler",
     running: list[_Row],
@@ -216,6 +290,8 @@ def _pack_waiting(
     budget: int,
     row_limit: int,
     aged: list[_Row],
+    *,
+    reserve_cold_prefixes: bool = False,
 ) -> list[tuple[_Row, int]]:
     """Charge current chunks and defer siblings until a preceding step can publish."""
     cache = scheduler.kv_cache_manager
@@ -245,12 +321,17 @@ def _pack_waiting(
     deferred_aged: list[_Row] = []
     selected: list[tuple[_Row, int]] = []
     first_fit = None
-    for row in chain(
-        aged,
-        groups["hit"],
-        deferred_aged,
-        (r for r in misses if r.request.request_id not in aged_ids),
-    ):
+    order = (
+        chain(misses, groups["hit"])
+        if reserve_cold_prefixes
+        else chain(
+            aged,
+            groups["hit"],
+            deferred_aged,
+            (r for r in misses if r.request.request_id not in aged_ids),
+        )
+    )
+    for row in order:
         if len(selected) == row_limit or budget == 0:
             break
         is_early_aged = has_hits and row.request.request_id in aged_ids and row not in deferred_aged
@@ -726,7 +807,23 @@ def schedule_scoring(
             ):
                 selected = admitted
         else:
-            planned = _pack_waiting(scheduler, continuing, groups, budget, row_limit, aged)
+            reserve = (
+                not running
+                and not in_flight
+                and not aged
+                and not throttle_prefills
+                and not use_kvbd
+                and _should_reserve_cold_prefixes(scheduler, groups, budget, row_limit)
+            )
+            planned = _pack_waiting(
+                scheduler,
+                continuing,
+                groups,
+                budget,
+                row_limit,
+                aged,
+                reserve_cold_prefixes=reserve,
+            )
             selected = [row for row, _ in planned]
             limits = {row.request.request_id: tokens for row, tokens in planned}
             pin_rows = selected

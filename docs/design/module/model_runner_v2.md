@@ -86,12 +86,34 @@ step with short hits. The scheduler pins the reusable blocks of budgeted
 hits and looks up misses during native admission, so followers can read
 the blocks just reserved by the producer. Each attention layer writes
 those blocks before reading them. Only the declared prefix is reusable.
-Hybrid scoring snapshots hits before native admission and packs
+By default, Hybrid scoring snapshots hits before native admission and packs
 continuations, older misses that have waited at least 250 ms, hits and other
 misses in that order. Native allocation checks the actual chunk against
 the Attention and GDN pools. A terminal row awaiting its receipt still
 occupies its runner slot. Abort returns its blocks only after all of its
 submitted steps retire.
+
+For candidates that must finish together, an offline caller can opt in per query.
+
+```python
+results = llm.score_batch(items, readout_token_ids, reserve_cold_prefixes=True)
+```
+
+The scheduler considers this ordering only on the initial dispatch of a
+complete, synchronous group with aligned Mamba state and chunked prefill.
+It counts each distinct cold checkpoint once and each private suffix once.
+It tries cold producers first only if the usual hit order would leave a
+checkpoint unfinished, all producers fit together, and the remaining
+suffixes fit in the next step. Both estimates skip hits that do not fit.
+The native block and row checks still decide admission. The estimate
+cannot guarantee a two-step finish under cache pressure.
+
+Running work, aged misses, partial hits, async scheduling, KVBD, and
+Dense FIFO retain their usual scheduling. Returning results in input order
+does not guarantee identical floating-point scores. Check ranking changes
+on representative inputs before enabling this option. The
+[paired example](../../../benchmarks/scoring/reserve_cold_prefixes.py)
+compares a targeted case with a shared-prefix control.
 
 Dense Ephemeral Suffix and Cascade use one plan for the whole step.
 Multi-group Cascade needs all scheduled rows to be at their cached
