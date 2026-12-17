@@ -16,17 +16,59 @@ from vllm_gr import GRLLM
 from vllm_gr.v1.scoring import ScoringRequest
 from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs
 
+_ROW_BUCKETS = (8, 16, 32, 64)
+_BATCH_SIZES = (8, 9, 16, 17, 32, 33, 64, 65, 128, 7, 8)
+_PADDED_ROWS = (8, 16, 16, 32, 32, 64, 64, 128, 128, 8, 8)
+
+
+def _runner(model_type: str, independent: bool) -> SimpleNamespace:
+    config = SimpleNamespace(
+        max_model_len=4096, hf_text_config=SimpleNamespace(model_type=model_type)
+    )
+    native = SimpleNamespace(num_active_loras=0)
+    return SimpleNamespace(
+        max_num_reqs=128,
+        max_num_tokens=4096,
+        vllm_config=SimpleNamespace(model_config=config),
+        kv_cache_config=SimpleNamespace(gdn_working_blocks=257 if independent else None),
+        device="cuda",
+        model=SimpleNamespace(forward=None),
+        model_state=SimpleNamespace(prepare_attn=None),
+        cudagraph_manager=SimpleNamespace(dispatch=lambda *_: native),
+    )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_row_buckets_follow_each_packed_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = SimpleNamespace(graph_pool_handle=lambda: None)
+    monkeypatch.setattr(torch, "get_device_module", lambda _: device)
+    runner = _runner("qwen3_5_text", True)
+    graphs = ScoringBackboneGraphs(runner, (96, 640, 1536), False, row_buckets=_ROW_BUCKETS)
+    with graphs.dispatch(runner):
+        dispatch = runner.cudagraph_manager.dispatch
+        # Different request counts can round up to the same packed token bucket.
+        for size, tokens, rows in ((8, 640, 8), (9, 630, 16), (16, 640, 16), (65, 640, 128)):
+            step = dispatch(size, tokens, None)
+            assert (step.num_tokens, step.num_reqs) == (640, rows)
+        # One cold document in an otherwise cached B16 batch leaves one suffix.
+        first = dispatch(16, 1424, None)
+        last = dispatch(1, 80, None)
+        assert (first.num_tokens, first.num_reqs) == (1536, 16)
+        assert (last.num_tokens, last.num_reqs) == (96, 8)
+
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "buckets,model_type,independent,expected",
     [
-        (None, "qwen3_5_text", True, [32] * 5),
-        ((8,), "qwen3_5_text", True, [8, 8, 32, 32, 8]),
-        ((8, 16, 64), "qwen3_5_text", True, [8, 8, 16, 32, 8]),
-        ((8,), "other", True, [32] * 5),
-        ((8,), "qwen3_5_text", False, [32] * 5),
+        (None, "qwen3_5_text", True, (128,) * len(_BATCH_SIZES)),
+        ((8,), "qwen3_5_text", True, tuple(8 if n <= 8 else 128 for n in _BATCH_SIZES)),
+        (_ROW_BUCKETS, "qwen3_5_text", True, _PADDED_ROWS),
+        ((*_ROW_BUCKETS, 256), "qwen3_5_text", True, _PADDED_ROWS),
+        (_ROW_BUCKETS, "other", True, (128,) * len(_BATCH_SIZES)),
+        (_ROW_BUCKETS, "qwen3_5_text", False, (128,) * len(_BATCH_SIZES)),
     ],
 )
 def test_full_scoring_row_capacity(
@@ -34,31 +76,20 @@ def test_full_scoring_row_capacity(
     buckets: tuple[int, ...] | None,
     model_type: str,
     independent: bool,
-    expected: list[int],
+    expected: tuple[int, ...],
 ) -> None:
     device = SimpleNamespace(graph_pool_handle=lambda: None)
     monkeypatch.setattr(torch, "get_device_module", lambda _: device)
-    config = SimpleNamespace(
-        max_model_len=1024, hf_text_config=SimpleNamespace(model_type=model_type)
-    )
-    native = SimpleNamespace(num_active_loras=0)
-    runner = SimpleNamespace(
-        max_num_reqs=32,
-        max_num_tokens=1024,
-        vllm_config=SimpleNamespace(model_config=config),
-        kv_cache_config=SimpleNamespace(gdn_working_blocks=65 if independent else None),
-        device="cuda",
-        model=SimpleNamespace(forward=None),
-        model_state=SimpleNamespace(prepare_attn=None),
-        cudagraph_manager=SimpleNamespace(dispatch=lambda *_: native),
-    )
+    runner = _runner(model_type, independent)
+    native = runner.cudagraph_manager.dispatch(1, 639, None)
     graphs = ScoringBackboneGraphs(runner, (4, 640), True, row_buckets=buckets)
     with graphs.dispatch(runner):
         dispatch = runner.cudagraph_manager.dispatch
-        assert [dispatch(n, 640, None).num_reqs for n in (1, 8, 9, 17, 7)] == expected
+        assert tuple(dispatch(n, 640, None).num_reqs for n in _BATCH_SIZES) == expected
+        assert dispatch(1, 640, None).num_reqs == expected[0]
         assert dispatch(1, 4, None).num_reqs == 4
         assert dispatch(1, 639, None) is native
-    assert runner.max_num_reqs == 32
+    assert runner.max_num_reqs == 128
 
 
 @pytest.mark.l3  # type: ignore[misc]
@@ -92,16 +123,16 @@ def _run_full_gdn_row_buckets(model: str) -> None:
             "beam_width": None,
             "candidate_width": None,
             "prefill_graph_enabled": False,
-            "scoring_gdn_slots": 64,
+            "scoring_gdn_slots": 256,
             "scoring_token_buckets": [640],
-            "scoring_row_buckets": [8],
-            "scoring_graph_warmup_shapes": [[80] * 8, [40] * 16],
+            "scoring_row_buckets": list(_ROW_BUCKETS),
+            "scoring_graph_warmup_shapes": [[640 // n] * n for n in (*_ROW_BUCKETS, 128)],
         },
         attention_backend="FLASH_ATTN",
         dtype="bfloat16",
         max_model_len=512,
         max_num_batched_tokens=1024,
-        max_num_seqs=16,
+        max_num_seqs=128,
         block_size=16,
         enable_prefix_caching=True,
         enable_chunked_prefill=True,
@@ -114,25 +145,30 @@ def _run_full_gdn_row_buckets(model: str) -> None:
         core = llm.llm_engine.engine_core.engine_core
         runner = core.model_executor.driver_worker.worker.model_runner
         graphs = runner._gr_scoring_backbone[1]
-        small = graphs.graphs[(640, 8)][1]
-        large = graphs.graphs[640][1]
+        assert graphs.row_buckets == _ROW_BUCKETS
+        captured = {n: graphs.graphs[(640, n)][1] for n in _ROW_BUCKETS}
+        captured[128] = graphs.graphs[640][1]  # Original capacity keeps the token-only key.
         rng = random.Random(1151)
         labels = [32, 71, 128, 271]
-        # Keep the token total fixed while crossing the row boundary in both directions.
-        for lengths in ([80] * 8, [71] * 8 + [72], [40] * 16, [90] * 6 + [100], [80] * 8):
+        # Keep 640 tokens even when the request count does not divide the bucket evenly.
+        for size, rows in zip(_BATCH_SIZES, _PADDED_ROWS, strict=True):
+            length, extra = divmod(640, size)
+            lengths = [length + 1] * extra + [length] * (size - extra)
             batch = [
                 ScoringRequest([rng.randrange(100, 10_000) for _ in range(n)]) for n in lengths
             ]
             with patch.object(runner.vllm_config.model_config, "enforce_eager", True):
                 reference = llm.score_batch(batch, labels)
-            graph = small if len(batch) <= 8 else large
+            graph = captured[rows]
             with patch.object(graph, "replay", wraps=graph.replay) as replay:
                 actual = llm.score_batch(batch, labels)
             replay.assert_called_once()
             metadata = replay.call_args.args[0]
             assert {
-                m.num_prefills for m in metadata.values() if isinstance(m, GDNAttentionMetadata)
-            } == {8 if len(batch) <= 8 else 16}
+                (m.num_prefill_tokens, m.num_prefills)
+                for m in metadata.values()
+                if isinstance(m, GDNAttentionMetadata)
+            } == {(640, rows)}
             assert len(actual) == len(batch)
             torch.testing.assert_close(
                 torch.tensor([row.values for row in actual]),
@@ -140,4 +176,5 @@ def _run_full_gdn_row_buckets(model: str) -> None:
                 atol=0.1875,
                 rtol=0,
             )
+        assert len(graphs.graphs) == len(captured)
         assert graphs.layout_fallbacks == 0
