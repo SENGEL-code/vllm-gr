@@ -126,6 +126,53 @@ The same path can use either ModelRunner on CUDA within the supported scope.
 The [constraint table formats](constraint_tables.md#build) describe the catalog
 artifact layout and have their own version identifiers.
 
+## Hybrid scoring graph rows
+
+For Qwen3.5 text scoring on CUDA ModelRunner V2, use
+`gr.scoring_row_buckets` to reduce padding of GDN state. The worker first
+selects a token bucket for all packed tokens in the scheduled step. Each
+active request still needs one state row, even when several requests share
+the same token bucket. The worker selects the smallest row capacity that
+fits the step, independently of the number of requests in the original batch.
+
+For example, with `max_num_seqs=128` the following Full Scoring settings
+warm four smaller graphs and the original graph for one 640-token bucket.
+Each warmup shape lists the prefill lengths of the requests in one step.
+
+```python
+gr = {
+    "beam_width": None,
+    "candidate_width": None,
+    "prefill_graph_enabled": False,
+    "scoring_gdn_slots": 256,
+    "scoring_gdn_cache_mode": "state",
+    "scoring_graph_mode": "full",
+    "scoring_token_buckets": [640],
+    "scoring_row_buckets": [8, 16, 32, 64],
+    "scoring_graph_warmup_shapes": [[640 // n] * n for n in (8, 16, 32, 64, 128)],
+}
+```
+
+| Requests in this step | Example for 640 tokens | Padded rows |
+| --- | --- | ---: |
+| 1 to 8 | 8 x 80 | 8 |
+| 9 to 16 | 16 x 40 | 16 |
+| 17 to 32 | 32 x 20 | 32 |
+| 33 to 64 | 64 x 10 | 64 |
+| 65 to 128 | 128 x 5 | 128 |
+
+Above the largest configured row bucket, the worker uses the original
+capacity, `min(token_bucket, max_num_reqs)`. This also caps smaller row
+buckets. A later step with just one remaining request can use eight rows.
+Scheduling, token packing, cache capacity and final-state writes stay unchanged.
+
+The default is `null`. Use strictly increasing positive integers with Full
+Scoring and independent GDN state slots in `state` mode. Other model types
+keep the original layout. Choose token buckets to cover your workload and
+row buckets based on the request counts per step. Each extra graph can use
+device memory. Prewarm frequently used combinations to avoid first-use
+capture latency, or omit `scoring_graph_warmup_shapes` for lazy capture.
+
 ## Beam settings
 
 | Setting | How to choose it |
