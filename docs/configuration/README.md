@@ -126,6 +126,38 @@ The same path can use either ModelRunner on CUDA within the supported scope.
 The [constraint table formats](constraint_tables.md#build) describe the catalog
 artifact layout and have their own version identifiers.
 
+## Hybrid scoring graph rows
+
+For Qwen3.5 text scoring on CUDA ModelRunner V2, set `gr.scoring_row_buckets`
+to reduce padding of GDN state when a step has few requests. One row represents
+one scheduled request. With `max_num_seqs=16`, these settings warm two graphs
+for the same 640-token bucket.
+
+```python
+gr = {
+    "beam_width": None,
+    "candidate_width": None,
+    "prefill_graph_enabled": False,
+    "scoring_gdn_slots": 64,
+    "scoring_gdn_cache_mode": "state",
+    "scoring_graph_mode": "full",
+    "scoring_token_buckets": [640],
+    "scoring_row_buckets": [8],
+    "scoring_graph_warmup_shapes": [[80] * 8, [40] * 16],
+}
+```
+
+Each step uses the smallest configured row count that fits its requests.
+For 1 to 8 requests the example uses 8 rows. For 9 to 16 it keeps the original
+16 rows. The token bucket and runner capacity always bound the padded row
+count. Scheduling, cache capacity and final-state writes stay unchanged.
+
+The default is `null`. Use strictly increasing positive integers with full
+scoring graphs and independent GDN state slots. Other model types keep the
+original layout. Each extra shape can consume memory and incur first-use
+capture latency. Warm both small and large batches for frequently used token
+buckets, and set `scoring_token_buckets` to cover the intended workload.
+
 ## Beam settings
 
 | Setting | How to choose it |

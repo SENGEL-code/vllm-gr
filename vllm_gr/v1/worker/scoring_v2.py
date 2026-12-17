@@ -21,10 +21,17 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_gr.config import GRConfig
 from vllm_gr.v1.scoring.gdn_kvbd import SCORING_KVBD_ATTR
-from vllm_gr.v1.scoring.protocol import SCORING_ARGS_KEY, ScoringOutputType, parse_scoring_args
+from vllm_gr.v1.scoring.protocol import (
+    SCORING_ARGS_KEY,
+    ScoringOutputType,
+    parse_scoring_args,
+)
 from vllm_gr.v1.scoring.scheduler import SCORING_DISPATCH_ATTR
 from vllm_gr.v1.worker.scoring_attn_v2 import scoring_output_pass_context
-from vllm_gr.v1.worker.scoring_backbone import ScoringBackboneGraphs, can_capture_scoring_backbone
+from vllm_gr.v1.worker.scoring_backbone import (
+    ScoringBackboneGraphs,
+    can_capture_scoring_backbone,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -73,7 +80,10 @@ def scoring_graph_dispatch(runner: Any) -> Iterator[None]:
         ):
             assert settings.scoring_token_buckets is not None
             graphs = ScoringBackboneGraphs(
-                runner, settings.scoring_token_buckets, settings.scoring_graph_exact_tokens
+                runner,
+                settings.scoring_token_buckets,
+                settings.scoring_graph_exact_tokens,
+                row_buckets=settings.scoring_row_buckets,
             )
             runner._gr_scoring_backbone = (manager, graphs)
         else:

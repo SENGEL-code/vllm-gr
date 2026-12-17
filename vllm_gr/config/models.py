@@ -62,6 +62,7 @@ class DeploymentOptions:
     scoring_gdn_slots: int | None = None
     scoring_gdn_cache_mode: str = "state"
     scoring_token_buckets: tuple[int, ...] | None = None
+    scoring_row_buckets: tuple[int, ...] | None = None
     scoring_graph_mode: str = "full"
     scoring_graph_exact_tokens: bool = False
     scoring_graph_warmup_shapes: tuple[tuple[int, ...], ...] | None = None
@@ -103,6 +104,7 @@ class DeploymentOptions:
             "prefill_token_buckets",
             "beam_batch_sizes",
             "scoring_token_buckets",
+            "scoring_row_buckets",
         ):
             value = getattr(self, key)
             if value is None:
@@ -117,9 +119,15 @@ class DeploymentOptions:
                 "prefill_token_buckets",
                 "beam_batch_sizes",
                 "scoring_token_buckets",
+                "scoring_row_buckets",
             ) and list(value) != sorted(set(value)):
                 raise ValueError(f"gr.{key} must be strictly increasing")
             object.__setattr__(self, key, tuple(value))
+        if self.scoring_row_buckets is not None:
+            if self.scoring_graph_mode != "full" or self.scoring_token_buckets is None:
+                raise ValueError("gr.scoring_row_buckets requires full Scoring token buckets")
+            if self.scoring_gdn_slots is None or self.scoring_gdn_cache_mode != "state":
+                raise ValueError("gr.scoring_row_buckets requires independent GDN state slots")
         shapes = self.scoring_graph_warmup_shapes
         if shapes is not None:
             if self.scoring_graph_mode != "full" or self.scoring_token_buckets is None:

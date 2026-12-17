@@ -73,7 +73,8 @@ gr:
   scoring_gdn_slots: null                  # Reserve independent GDN state slots on CUDA V2 Hybrid models.
   scoring_gdn_cache_mode: state            # state: store checkpoints; kvbd: reconstruct checkpoints on hits.
   scoring_token_buckets: null              # Packed token totals for Native Scoring graphs.
-  scoring_graph_mode: full                 # Use one whole-backbone graph per configured scoring token bucket.
+  scoring_row_buckets: null                # Optional smaller request capacities for Qwen3.5 GDN state graphs.
+  scoring_graph_mode: full                 # Capture the whole backbone for each scoring shape.
   scoring_graph_warmup_shapes: null         # Optional batches of row lengths for startup capture.
   scoring_graph_exact_tokens: false        # Replay only at the actual packed size. Other sizes run unpadded.
   enable_short_suffix_attention: true      # Allow short-suffix Attention optimization for Beam.

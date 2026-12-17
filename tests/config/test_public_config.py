@@ -33,6 +33,37 @@ from vllm_gr.platforms.config import BackendConfigService
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_scoring_row_buckets_round_trip() -> None:
+    assert load_gr_config().deployment.scoring_row_buckets is None
+    settings = {
+        "scoring_token_buckets": [640],
+        "scoring_gdn_slots": 64,
+        "scoring_row_buckets": [4, 8],
+    }
+    config = gr_config_from_mapping({"gr": settings})
+    snapshot = gr_config_to_mapping(config)
+    gr = snapshot["gr"]
+    assert isinstance(gr, dict) and gr["scoring_row_buckets"] == [4, 8]
+    assert gr_config_from_mapping(snapshot).deployment.scoring_row_buckets == (4, 8)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "overrides",
+    [{"scoring_row_buckets": rows} for rows in ([], [0], [True], [8, 8], [8, 4])]
+    + [
+        {"scoring_token_buckets": None},
+        {"scoring_graph_mode": "piecewise"},
+        {"scoring_graph_mode": "compile"},
+        {"scoring_gdn_slots": None},
+        {"scoring_gdn_cache_mode": "kvbd"},
+    ],
+)
+def test_invalid_scoring_row_buckets(overrides: dict[str, object]) -> None:
+    settings = {"scoring_token_buckets": [640], "scoring_gdn_slots": 64, "scoring_row_buckets": [8]}
+    with pytest.raises(ValueError, match="scoring_row_buckets"):
+        gr_config_from_mapping({"gr": settings | overrides})
+
+
 @pytest.mark.parametrize("backend", ["cuda", "npu"])  # type: ignore[misc]
 def test_decode_gate_configuration_reaches_public_loader(
     backend: str,
