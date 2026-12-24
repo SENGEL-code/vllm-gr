@@ -864,6 +864,7 @@ class GPUBeamStageRunner:
                 rows,
                 tile_offset=start // LOCAL_TILE_SIZE,
                 first=index == 0,
+                unit_temperature=self._unit_temperature,
                 allow_inplace_flash=plan is not None and self._flash_temperature_ok,
             )
         repair_emit(rows, top_k, scratch, *candidates, counts)

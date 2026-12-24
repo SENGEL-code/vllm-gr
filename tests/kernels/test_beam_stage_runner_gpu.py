@@ -869,6 +869,7 @@ def _assert_sliced_head_non_divisible_vocab_peak_allocation():
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        _unit_temperature=True,
         temperatures=torch.ones(rows, device="cuda"),
     )
 
@@ -993,6 +994,7 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
         _head_layout=(weight, ready),
         _head_buffers=_HeadLogits((weight, ready), hidden.device),
         _active_slice_cols=cols,
+        _unit_temperature=True,
         temperatures=torch.ones(rows, device="cuda"),
     )
     scratch = allocate_mcap_topk_scratch(rows, vocab_size, top_k, hidden.device)
@@ -1298,6 +1300,7 @@ def test_flash_sliced_kernel_format_reload_refreshes_projection(tmp_path, monkey
         _head_layout=layout,
         _head_buffers=_HeadLogits(layout, device),
         _active_slice_cols=16384,
+        _unit_temperature=True,
         _flash_temperature_ok=True,
         temperatures=torch.ones(1, device=device),
     )
