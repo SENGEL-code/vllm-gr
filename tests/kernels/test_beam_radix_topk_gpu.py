@@ -121,6 +121,44 @@ def test_radix_matches_current_merge_and_cpu_fp32(
     _assert_result(beam_radix_topk_out(*args, radix, mask_invalid_indices=True), reference)
 
 
+@pytest.mark.parametrize("winners", [128, 256])
+@pytest.mark.parametrize("mask_invalid_indices", [False, True])
+def test_sorted_merge_ragged_graph_replay(winners: int, mask_invalid_indices: bool) -> None:
+    # Five input lists with a partial final tile. The overallocated scratch
+    # also checks that row offsets do not assume the logical list count.
+    batch, width, candidates = 3, 129, 9
+    parent = torch.full((batch * width,), -0.0, device="cuda")
+    local = torch.zeros((batch, width * candidates), device="cuda")
+    valid = torch.ones_like(local, dtype=torch.bool)
+    scratch = allocate_beam_selection_scratch(batch, width, 16, winners, parent.device)
+    args = (
+        parent,
+        local.view(-1, candidates),
+        valid.view(-1, candidates),
+        batch,
+        width,
+        candidates,
+        winners,
+    )
+    _hierarchical_topk_out(*args, scratch, mask_invalid_indices=mask_invalid_indices)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = _hierarchical_topk_out(*args, scratch, mask_invalid_indices=mask_invalid_indices)
+    graph.replay()
+    _assert_result(captured, _fp32_reference(*args, mask_invalid_indices=mask_invalid_indices))
+
+    local[0, ::2] = -0.0
+    local[0, -1] = float("inf")
+    valid[1:].zero_()
+    valid[1, [1, 257, -1]] = True
+    local[1, 1] = float("nan")
+    local[1, 257] = -float("inf")
+    local[1, -1] = -1
+    graph.replay()
+    _assert_result(captured, _fp32_reference(*args, mask_invalid_indices=mask_invalid_indices))
+
+
 @pytest.mark.parametrize("mask_invalid_indices", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
 def test_radix_ties_nonfinite_and_invalid(mask_invalid_indices: bool, masked: bool) -> None:

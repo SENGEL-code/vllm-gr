@@ -123,6 +123,48 @@ def _local_beam_topk_kernel(
         )
 
 
+@triton.jit
+def _merge_sorted_pair(scores, indices, first, list_count, base, ranks, WIDTH: tl.constexpr):
+    left = base + first * WIDTH + ranks
+    right = base + (first + 2) * WIDTH - 1 - ranks
+    i = tl.load(indices + left, mask=first < list_count, other=-1)
+    j = tl.load(indices + right, mask=first + 1 < list_count, other=-1)
+    a = tl.load(scores + left, mask=first < list_count, other=-float("inf"))
+    b = tl.load(scores + right, mask=first + 1 < list_count, other=-float("inf"))
+    # Both lists are already sorted. Reversing the second makes their
+    # concatenation bitonic. Its low half after one compare-exchange contains
+    # exactly the K winners and remains bitonic, including any padded tail.
+    return tl.minimum(_pack_score_flat(a, i, i >= 0), _pack_score_flat(b, j, j >= 0))
+
+
+@triton.jit(do_not_specialize=["list_count", "scratch_stride"])
+def _merge_sorted_beam_topk_kernel(
+    input_scores,
+    input_flat_indices,
+    output_scores,
+    output_flat_indices,
+    list_count,
+    scratch_stride,
+    WIDTH: tl.constexpr,
+):
+    base = tl.program_id(0) * scratch_stride
+    group = tl.program_id(1)
+    first = group * 4
+    ranks = tl.arange(0, WIDTH)
+    keys = _merge_sorted_pair(
+        input_scores, input_flat_indices, first, list_count, base, ranks, WIDTH
+    )
+    other = _merge_sorted_pair(
+        input_scores, input_flat_indices, first + 2, list_count, base, ranks, WIDTH
+    )
+    # Form the next bitonic pair directly, without a separate reversal.
+    low = tl.minimum(tl.bitonic_merge(keys), tl.bitonic_merge(other, descending=True))
+    winners = tl.bitonic_merge(low)
+    out = base + group * WIDTH + ranks
+    tl.store(output_scores + out, unpack_score(winners))
+    tl.store(output_flat_indices + out, winners.to(tl.int32))
+
+
 @triton.jit(
     do_not_specialize=[
         "list_count",
@@ -640,6 +682,8 @@ def _hierarchical_topk_out(
     )
     validity = candidate_valid_mask if candidate_valid_mask is not None else top_logprobs
     select_block = triton.next_power_of_2(selection_width)
+    sorted_merge = selection_width in (128, 256) and list_count > 1
+    local_warps = 16 if local_block >= 1024 else (8 if local_block >= 128 else 4)
     _local_beam_topk_kernel[(batch_size, list_count)](
         cumulative_logprobs,
         top_logprobs,
@@ -657,38 +701,50 @@ def _hierarchical_topk_out(
         # (bitonic Top-K) instead of sorting every lane.  0 keeps the plain
         # sort for the square W == K case.
         SELECT_BLOCK=select_block if select_block < local_block else 0,
-        # A wider selection (a beam width above 256) makes one local list span
-        # more than 256 lanes; add a tier so the per-thread register load of
-        # the in-block sort does not explode.  Widths <= 256 are unchanged.
-        num_warps=16 if local_block >= 1024 else (8 if local_block >= 128 else 4),
+        # One warp can sort a 256-element local tile without inter-warp
+        # exchanges. Keep the wider-list tiers for the general case.
+        num_warps=1 if sorted_merge else local_warps,
     )
     input_scores = scratch.local_scores
     input_indices = scratch.local_flat_indices
     output_scores = scratch.merge_scores
     output_indices = scratch.merge_flat_indices
-    # Merge several lists per level while keeping one CTA's candidate set
+    # Use four presorted lists at the common fixed power-of-two widths.
+    # The general path keeps one CTA's candidate set
     # bounded at 2048 lanes: 8-way for a 256-wide selection, 4-way at 512,
     # binary at 1024.  Fewer levels means fewer launches and fewer full passes
     # over the survivor set.
-    fan_in = max(2, min(8, 2048 // select_block))
+    fan_in = 4 if sorted_merge else max(2, min(8, 2048 // select_block))
     merge_block = triton.next_power_of_2(fan_in * selection_width)
     while list_count > 1:
         next_count = (list_count + fan_in - 1) // fan_in
-        _merge_beam_topk_kernel[(batch_size, next_count)](
-            input_scores,
-            input_indices,
-            output_scores,
-            output_indices,
-            list_count,
-            selection_width,
-            scratch_stride,
-            BLOCK=merge_block,
-            FAN_IN=fan_in,
-            # Same tier rationale as the local list: one merge spans
-            # ``fan_in * selection_width`` lanes, i.e. 1024 at a beam width of
-            # 512 and 2048 at 1024.  Widths <= 256 are unchanged.
-            num_warps=16 if merge_block >= 1024 else (8 if merge_block >= 256 else 4),
-        )
+        if sorted_merge:
+            _merge_sorted_beam_topk_kernel[(batch_size, next_count)](
+                input_scores,
+                input_indices,
+                output_scores,
+                output_indices,
+                list_count,
+                scratch_stride,
+                WIDTH=selection_width,
+                num_warps=2,
+            )
+        else:
+            _merge_beam_topk_kernel[(batch_size, next_count)](
+                input_scores,
+                input_indices,
+                output_scores,
+                output_indices,
+                list_count,
+                selection_width,
+                scratch_stride,
+                BLOCK=merge_block,
+                FAN_IN=fan_in,
+                # Same tier rationale as the local list: one merge spans
+                # ``fan_in * selection_width`` lanes, i.e. 1024 at a beam width of
+                # 512 and 2048 at 1024.  Widths <= 256 are unchanged.
+                num_warps=16 if merge_block >= 1024 else (8 if merge_block >= 256 else 4),
+            )
         input_scores, output_scores = output_scores, input_scores
         input_indices, output_indices = output_indices, input_indices
         list_count = next_count

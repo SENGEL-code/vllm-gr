@@ -261,11 +261,17 @@ The final score normalization covers the entire vocabulary.
 | Setting | Principle and tuning guidance |
 | --- | --- |
 | `gr.topk_keep` | Default 8, range 1..256. Local retention per row and vocabulary tile, adjusted for K and coverage. More retained entries can reduce repair scans while increasing persistent scratch, sorting work, registers and shared memory. This setting applies to Prefill and Decode. |
-| `gr.topk_select: i64` | Default full 64-bit score and token-ID ordering keys. Use as the first reference for candidate quality and performance. |
+| `gr.topk_select: i64` | Default exact score and token-ID ordering. Eligible BF16 tiles use lossless 32-bit local keys and restore the full 64-bit keys before merging. |
 | `gr.topk_select: i32` | Short keys for local selection. Keys can collide near the cutoff and require extra boundary evidence and repair. Test independently with actual scores and K. Check the same logits against the reference before using this path. |
 | `gr.topk_select: flash` | Opt-in FlashInfer Top-K for eligible unsliced CUDA logits. Reserves a worker-shared logits buffer and computes normalization over the full vocabulary. Compare it on eligible small row counts and validate output. |
 | `gr.topk_select: flash_wide` | Opt-in FlashInfer Top-K for 1,024 to 2,048 rows of BF16 or FP16 Decode logits without catalog constraints. Uses full projection instead of automatic slicing when the shared buffer covers the batch. |
 | `gr.topk_select: flash_sliced` | Keep automatic vocabulary slicing and use the first slice to establish a per-row score cutoff. Eligible calls use FlashInfer on that slice. No full-vocabulary FlashInfer buffer is reserved. |
+
+With `i64`, BF16 logits at temperature 0 or 1, K of 128 or 256 and an effective
+keep of 8, local selection can store the score and tile position in 32 bits.
+A first slice starting at token zero can retain extra keys in unused scratch
+space. Later slices can skip selection for tiles strictly below the running
+cutoff. All tiles still contribute to normalization.
 
 The `flash` selector requires a compatible FilteredTopK implementation, at most
 256 rows within the reserved geometry, and temperatures of 0 or 1. Single-row

@@ -775,6 +775,109 @@ def _assert_same_selection(got: _SelectOut, want: _SelectOut) -> None:
     assert torch.equal(got[3], want[3])
 
 
+@pytest.mark.gpu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("top_k", [128, 256])  # type: ignore[misc]
+@pytest.mark.parametrize("streaming", [False, True])  # type: ignore[misc]
+def test_mcap_exact_bf16_keys_on_replay(top_k: int, streaming: bool) -> None:
+    """Check packed ties, padding, changing repair sets and first-shard retention."""
+    rows, vocab, cols = 5, 151936, 25 * LOCAL_TILE_SIZE
+    generator = torch.Generator().manual_seed(1217)
+    logits = torch.randn((rows, vocab), generator=generator, dtype=torch.bfloat16).cuda()
+    logits[1].fill_(-8)
+    logits[1, 0:cols:LOCAL_TILE_SIZE] = 8
+    # Ten or eleven winners per tile exceed the ordinary eight-key budget.
+    pos = torch.arange(top_k, device="cuda")
+    spread = (pos % 25) * LOCAL_TILE_SIZE + pos // 25
+    logits[1, spread] = 8
+    logits[2].zero_()
+    logits[2, ::2] = -0.0
+    logits[3].fill_(-float("inf"))
+    logits[3, 0] = float("nan")
+    logits[3, 1] = float("inf")
+    logits[3, -5:] = -3
+    logits[4] = -logits[4].abs()
+    temperatures = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0], device="cuda")
+    scratch = allocate_mcap_topk_scratch(rows, vocab, top_k, logits.device, select="i64")
+    reference = allocate_mcap_topk_scratch(rows, vocab, top_k, logits.device, select="i64")
+    actual = _select_out(logits, temperatures, top_k, scratch, unit_temperature=True)
+    buffer = torch.empty((rows, cols), device="cuda", dtype=logits.dtype)
+
+    def run() -> None:
+        if not streaming:
+            unconstrained_topk_mcap_out(
+                logits, temperatures, top_k, scratch, *actual, unit_temperature=True
+            )
+            return
+        for start in range(0, vocab, cols):
+            part = buffer[:, : min(cols, vocab - start)]
+            part.copy_(logits[:, start : start + cols])
+            stream_slice(
+                part,
+                temperatures,
+                top_k,
+                scratch,
+                rows,
+                tile_offset=start // LOCAL_TILE_SIZE,
+                unit_temperature=True,
+            )
+        repair_emit(rows, top_k, scratch, *actual)
+
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for hot in (False, True, False):
+        logits[1, :top_k] = 16 if hot else -8
+        # A later tile ties the current cutoff only on the hot replay.
+        logits[1, cols] = 16 if hot else -8
+        if not hot:
+            logits[1, spread] = 8
+        logits[0].normal_()
+        graph.replay()
+        expected = _select_out(logits, temperatures, top_k, reference, unit_temperature=False)
+        _assert_same_selection(actual, expected)
+        if streaming:
+            assert bool(scratch.tile_flag[1, :25].any()) == hot
+            skipped = scratch.local_keys[1, 25 * scratch.keep] == torch.iinfo(torch.int64).max
+            assert bool(skipped) != hot
+        else:
+            assert torch.equal(actual[1], expected[1])
+        assert torch.equal(actual[0][2], pos.int())
+        assert actual[3][3].item() == 5
+
+
+@pytest.mark.gpu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize("reverse", [False, True])  # type: ignore[misc]
+def test_mcap_bf16_short_scratch_and_reordered_slices(reverse: bool) -> None:
+    """The first slice may start late or have too little room for a wider keep."""
+    rows, top_k = 2, 256
+    cols, vocab = 25 * LOCAL_TILE_SIZE, 32 * LOCAL_TILE_SIZE + 13
+    logits = torch.full((rows, vocab), -1, dtype=torch.bfloat16, device="cuda")
+    logits[1, -top_k:] = -0.5
+    temperatures = torch.ones(rows, device="cuda")
+    scratch = allocate_mcap_topk_scratch(rows, vocab, top_k, logits.device, select="i64")
+    expected = _select_out(logits, temperatures, top_k, scratch, unit_temperature=False)
+    actual = tuple(torch.empty_like(t) for t in expected)
+    # A stale, high cutoff must not prune the first slice of this request.
+    scratch.repair_running.fill_(-1)
+    for idx, start in enumerate((cols, 0) if reverse else (0, cols)):
+        stream_slice(
+            logits[:, start : start + cols],
+            temperatures,
+            top_k,
+            scratch,
+            rows,
+            tile_offset=start // LOCAL_TILE_SIZE,
+            first=idx == 0,
+            unit_temperature=True,
+        )
+    repair_emit(rows, top_k, scratch, *actual)
+    _assert_same_selection(actual, expected)
+
+
 def _flash_parity_logits() -> torch.Tensor:
     rows, vocab_size = 6, 2048
     generator = torch.Generator().manual_seed(20261122)
